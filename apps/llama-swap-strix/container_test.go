@@ -29,15 +29,12 @@ func Test(t *testing.T) {
 	helpers.RequireCommandSucceeds(t, image, nil, "/bin/sh", "-c",
 		"test -s /app/llama-source.txt && cat /app/llama-source.txt")
 
-	// Proves the FORK was compiled and not upstream. --spec-draft-adaptive
-	// exists only in LaurentZuijdwijk/llama.cpp; building upstream by mistake
-	// yields an image that runs perfectly and benchmarks as a null result,
-	// which reads as "the fork does nothing" rather than as a build error.
-	//
-	// Guard, not a feature test: drop this assertion if this app is ever
-	// pointed back at an upstream ref (see LLAMA_REPO in docker-bake.hcl).
+	// The flags ai-box's routes depend on for Qwen4: --ple (engram table
+	// override, #31185) and MTP self-speculation (`--spec-type draft-mtp`).
+	// Upstream build since 2026-12-04, so the fork-only --spec-draft-adaptive
+	// guard that used to live here is gone.
 	helpers.RequireCommandSucceeds(t, image, nil, "/bin/sh", "-c",
-		"/app/llama-server --help 2>&1 | grep -q -- --spec-draft-adaptive")
+		"/app/llama-server --help 2>&1 | grep -q -- --ple && /app/llama-server --help 2>&1 | grep -q draft-mtp")
 
 	// The base image must survive the graft: llama-swap orchestrates, and
 	// ai-box's llama-swap config execs /app/llama-server per route.

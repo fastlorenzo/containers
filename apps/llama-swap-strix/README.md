@@ -6,6 +6,14 @@ unified memory, Vulkan/RADV backend). It is not a general-purpose image.
 
 ## What it currently carries
 
+**2026-12-04: upstream ggml-org/llama.cpp `b12973`** grafted onto stock
+`v278-vulkan-b12949`, purely to get Qwen4 support (ggml-org/llama.cpp#33626,
+first in b12969) onto ai-box before the stock nightly carries it. No patches.
+The fork notes below are history: that build was promoted on 2026-08-27 and
+retired for stock b12375 on 2026-11-14.
+
+## Previously carried (fork, 2026-08-27 → 2026-11-14)
+
 [**LaurentZuijdwijk/llama.cpp**](https://github.com/LaurentZuijdwijk/llama.cpp)
 `c28d538d` (2026-08-25), a fork whose upstream merge base is ggml-org
 `95b8e33e1` (2026-08-23). Vulkan-only work, tested by its author on a Radeon

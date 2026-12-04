@@ -9,12 +9,15 @@ variable "APP" {
 // Deliberately carries no `// renovate:` annotation — see BASE_IMAGE and
 // .renovaterc.json5.
 variable "VERSION" {
-  default = "lz-c28d538d"
+  default = "b12973"
 }
 
-// What to compile. Upstream by default; the fork for the current experiment.
+// What to compile. 2026-12-04: back to UPSTREAM — ai-box needs Qwen4
+// (ggml-org/llama.cpp#33626, first in b12969) before mostlygeek's nightly
+// llama-swap image carries it. Once a stock v27x-vulkan-b>=12969 tag exists,
+// ai-box goes back to the stock image and this app returns to experiments.
 variable "LLAMA_REPO" {
-  default = "https://github.com/LaurentZuijdwijk/llama.cpp.git"
+  default = "https://github.com/ggml-org/llama.cpp.git"
 }
 
 // Tag (bNNNNN) or full commit SHA. MUST be a SHA for anything that is not an
@@ -25,10 +28,13 @@ variable "LLAMA_REPO" {
 // c28d538d = LaurentZuijdwijk/llama.cpp master @ 2026-08-25T23:49Z, whose
 // upstream merge base is ggml-org 95b8e33e1 (2026-08-23).
 variable "LLAMA_REF" {
-  default = "c28d538df5c02643e701a8004db84dbf1bb0ffb2"
+  default = "b12973"
 }
 
 // The stock llama-swap image the build is grafted onto and compared against.
+// 2026-12-04: v278-vulkan-b12949 (built 2026-12-03 18:04 UTC, 20 builds before
+// Qwen4 support), so the graft changes llama.cpp b12949 -> b12973 and nothing
+// else.
 // Only llama-server and the ggml backends are replaced, so this supplies
 // llama-swap itself and the runtime layout.
 //
@@ -37,11 +43,11 @@ variable "LLAMA_REF" {
 // that older digest was dropped from the registry when mostlygeek re-pushed the
 // tag and no longer pulls — the box only still runs it from local cache.
 variable "BASE_IMAGE" {
-  default = "ghcr.io/mostlygeek/llama-swap@sha256:23b44d01e07a3c0c0c2dc270a9faac21b666d7e99324c5190982f5d504008d80"
+  default = "ghcr.io/mostlygeek/llama-swap@sha256:b2d6fb7402eaa4ecd7afc6ba95d06d15e6dc250eced0b5f68cacc3969bee4c59"
 }
 
 variable "SOURCE" {
-  default = "https://github.com/LaurentZuijdwijk/llama.cpp"
+  default = "https://github.com/ggml-org/llama.cpp"
 }
 
 group "default" {
