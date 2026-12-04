@@ -33,9 +33,13 @@ ARG LLAMA_REPO=https://github.com/ggml-org/llama.cpp.git
 ARG LLAMA_REF
 
 # ── Web UI ────────────────────────────────────────────────────────────
-# llama-server embeds tools/ui/dist at compile time and that directory is a
-# build artifact, not tracked in git — so it has to be built here, exactly as
+# llama-server embeds the web UI's dist/ at compile time and that directory is
+# a build artifact, not tracked in git — so it has to be built here, exactly as
 # upstream's Dockerfile does, or the server ends up without its UI.
+#
+# Location moved upstream between the fork's base (Aug 2026: tools/ui) and
+# b12973 (ui/apps/chat, compiling sibling libs from ui/lib/*). This follows the
+# CURRENT layout; building an August-era ref again needs the old two paths.
 
 FROM docker.io/node:${NODE_VERSION} AS web
 
@@ -50,7 +54,7 @@ RUN git init -q . \
     && git checkout -q FETCH_HEAD \
     && git log -1 --format='%H %cI %s' | tee /llama-source.txt
 
-WORKDIR /src/tools/ui
+WORKDIR /src/ui/apps/chat
 RUN npm ci && LLAMA_BUILD_NUMBER="${VERSION#b}" npm run build
 
 # ── Build ─────────────────────────────────────────────────────────────
@@ -95,7 +99,7 @@ RUN set -eux; \
     cat /llama-source.txt >> /patches-applied.txt; \
     cat /patches-applied.txt
 
-COPY --from=web /src/tools/ui/dist tools/ui/dist
+COPY --from=web /src/ui/apps/chat/dist ui/apps/chat/dist
 
 RUN cmake -B build \
         -DGGML_NATIVE=OFF \
