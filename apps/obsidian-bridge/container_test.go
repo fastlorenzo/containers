@@ -50,6 +50,39 @@ assert convo.includes == ("8. Agents/sessions/openclaw", "8. Agents/sessions/web
 os.environ["AGENT_DIR"] = "8. Bots/"
 assert load_config().transcript_dirs[0] == "8. Bots/sessions/openclaw"`
 
+// mcpHostAllowlist asserts DNS-rebinding protection stays on with an env allowlist: a listed
+// Host (exact or `name:*` with a port) passes, loopback always passes, an unlisted Host gets 421
+// and an unlisted Origin 403. Each POST is a bare MCP initialize, which needs no Open WebUI.
+const mcpHostAllowlist = `import os
+from contextlib import asynccontextmanager
+os.environ.update(WEBUI_URL="http://x", WEBUI_KEY="k", BRAIN_TOKEN_TEST="t",
+                  MCP_ALLOWED_HOSTS="brain.example.lan, bridge.ns.svc:*",
+                  MCP_ALLOWED_ORIGINS="https://brain.example.lan")
+from fastapi.testclient import TestClient
+from bridge.config import load_config
+from bridge.server import RUNTIME, create_app, mcp
+cfg = RUNTIME.cfg = load_config()
+assert cfg.mcp_allowed_hosts[:2] == ("127.0.0.1:*", "localhost:*"), cfg.mcp_allowed_hosts
+assert "bridge.ns.svc:*" in cfg.mcp_allowed_hosts, cfg.mcp_allowed_hosts
+@asynccontextmanager
+async def lifespan(_app):
+    async with mcp.session_manager.run():
+        yield
+init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+headers = {"authorization": "Bearer t", "accept": "application/json, text/event-stream"}
+with TestClient(create_app(lifespan)) as client:
+    def status(host, **extra):
+        return client.post("/mcp/", json=init, headers={**headers, "host": host, **extra}).status_code
+    assert status("evil.example") == 421
+    assert status("bridge.ns.svc") == 421
+    assert status("brain.example.lan") == 200
+    assert status("bridge.ns.svc:8770") == 200
+    assert status("127.0.0.1:8770") == 200
+    assert status("localhost:8770") == 200
+    assert status("brain.example.lan", origin="https://evil.example") == 403
+    assert status("brain.example.lan", origin="https://brain.example.lan") == 200`
+
 func Test(t *testing.T) {
 	image := helpers.GetTestImage("ghcr.io/fastlorenzo/obsidian-bridge:rolling")
 
@@ -62,4 +95,5 @@ func Test(t *testing.T) {
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", configRequiresCredentials)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", renderNoteStripsQueries)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", tokensAndAgentDir)
+	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", mcpHostAllowlist)
 }

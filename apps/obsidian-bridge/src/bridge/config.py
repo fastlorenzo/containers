@@ -39,6 +39,14 @@ TOKEN_ENV_PREFIX = "BRAIN_TOKEN_"
 # Quick capture. The Guide defines this as "Unsorted. Emptied weekly."
 INBOX_DIR = "0. Inbox"
 
+# MCP DNS-rebinding protection (MCP_ALLOWED_HOSTS / MCP_ALLOWED_ORIGINS).
+# The SDK only trusts localhost by default, which rejects the gateway host
+# and the in-cluster Service name with 421. These loopback entries are always
+# kept, so the colocated OpenClaw (127.0.0.1) cannot be locked out by an
+# override; the env adds to them. `name:*` matches the name with any port.
+DEFAULT_MCP_ALLOWED_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+DEFAULT_MCP_ALLOWED_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
@@ -81,6 +89,11 @@ def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     if raw is None:
         return default
     return tuple(item.strip() for item in raw.replace(",", "\n").splitlines() if item.strip())
+
+
+def _env_allowlist(name: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
+    """The defaults plus a comma- or newline-separated env list, deduplicated in order."""
+    return tuple(dict.fromkeys(defaults + _env_list(name, ())))
 
 
 def _env_tokens() -> tuple[tuple[str, str], ...]:
@@ -136,6 +149,10 @@ class Config:
     excludes: tuple[str, ...] = field(default=DEFAULT_EXCLUDES)
     agent_dir: str = DEFAULT_AGENT_DIR
     legacy_agent_dirs: tuple[str, ...] = DEFAULT_LEGACY_AGENT_DIRS
+    # Host / Origin header values the MCP transport accepts (`name:*` = any
+    # port). Anything else gets 421 (Host) or 403 (Origin).
+    mcp_allowed_hosts: tuple[str, ...] = DEFAULT_MCP_ALLOWED_HOSTS
+    mcp_allowed_origins: tuple[str, ...] = DEFAULT_MCP_ALLOWED_ORIGINS
 
     @property
     def agent_excludes(self) -> tuple[str, ...]:
@@ -201,4 +218,6 @@ def load_config(*, require_webui: bool = True) -> Config:
         extra_sources=_env_sources("EXTRA_SOURCES"),
         agent_dir=(os.environ.get("AGENT_DIR", "").strip().strip("/") or DEFAULT_AGENT_DIR),
         legacy_agent_dirs=_env_list("LEGACY_AGENT_DIRS", DEFAULT_LEGACY_AGENT_DIRS),
+        mcp_allowed_hosts=_env_allowlist("MCP_ALLOWED_HOSTS", DEFAULT_MCP_ALLOWED_HOSTS),
+        mcp_allowed_origins=_env_allowlist("MCP_ALLOWED_ORIGINS", DEFAULT_MCP_ALLOWED_ORIGINS),
     )
