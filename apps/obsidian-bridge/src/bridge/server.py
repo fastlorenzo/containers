@@ -5,6 +5,7 @@ consumers speak different ones — Open WebUI registers OpenAPI tool servers,
 OpenClaw registers MCP servers.
 """
 
+import hmac
 import logging
 import os
 from datetime import datetime, timezone
@@ -22,9 +23,9 @@ from .webui import WebUIClient
 
 LOG = logging.getLogger("obsidian-bridge.server")
 
-# Routes reachable without the bearer token. Everything else — capture and the
+# Routes reachable without a bearer token. Everything else — capture and the
 # whole MCP surface — is authenticated, since the service is exposed through
-# the LAN gateway for Open WebUI's benefit.
+# the LAN gateway (Open WebUI, Hermes) and in-mesh (hermes-web).
 _PUBLIC_PATHS = frozenset({"/healthz", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"})
 
 
@@ -74,6 +75,21 @@ async def _resolve_kid(client: WebUIClient, state: State, name: str) -> str:
             return str(candidate["id"])
 
     raise ValueError(f"no collection named {name!r}")
+
+
+def match_token(tokens: tuple[tuple[str, str], ...], presented: str) -> str | None:
+    """Return the name of the token that matches `presented`, or None.
+
+    Every configured token is compared, each with hmac.compare_digest, so
+    the response time reveals neither which token matched nor how much of a
+    wrong one was right.
+    """
+    candidate = presented.encode()
+    matched: str | None = None
+    for name, value in tokens:
+        if hmac.compare_digest(candidate, value.encode()) and matched is None:
+            matched = name
+    return matched
 
 
 def _capture(cfg: Config, title: str, content: str, source_url: str | None) -> str:
@@ -182,13 +198,17 @@ def create_app(lifespan: Any) -> FastAPI:
     @app.middleware("http")
     async def require_token(request: Request, call_next: Any) -> Any:
         cfg = RUNTIME.cfg
-        if request.url.path in _PUBLIC_PATHS or cfg is None or not cfg.capture_token:
+        if request.url.path in _PUBLIC_PATHS or cfg is None or not cfg.tokens:
             return await call_next(request)
 
         header = request.headers.get("authorization", "")
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        if token != cfg.capture_token:
+        name = match_token(cfg.tokens, token) if token else None
+        if name is None:
+            # Never log the presented value, not even a prefix.
+            LOG.warning("auth rejected %s %s", request.method, request.url.path)
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
+        LOG.info("auth ok token=%s %s %s", name, request.method, request.url.path)
         return await call_next(request)
 
     @app.get("/healthz", include_in_schema=False)

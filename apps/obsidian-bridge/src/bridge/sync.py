@@ -12,7 +12,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import vault
-from .config import AGENT_NAMESPACE, TRANSCRIPT_DIRS, Config
+from .config import Config
 from .markdown import render_note
 from .state import FileRecord, State, save_state
 from .webui import WebUIClient
@@ -69,13 +69,13 @@ def collection_specs(cfg: Config) -> list[CollectionSpec]:
         CollectionSpec(
             name=cfg.collection_vault,
             description="Obsidian vault — curated notes (synced by obsidian-bridge)",
-            excludes=cfg.excludes + (AGENT_NAMESPACE,),
+            excludes=cfg.excludes + cfg.agent_excludes,
         ),
         CollectionSpec(
             name=cfg.collection_conversations,
             description="Conversation transcripts from OpenClaw and Open WebUI",
-            includes=TRANSCRIPT_DIRS,
-            excludes=cfg.excludes,
+            includes=cfg.transcript_dirs,
+            excludes=cfg.excludes + cfg.legacy_excludes,
             banner=TRANSCRIPT_BANNER,
         ),
     ]
@@ -190,7 +190,7 @@ async def sync_collection(
 
 async def sync_all(client: WebUIClient, cfg: Config, state: State) -> dict[str, SyncStats]:
     if not cfg.dry_run:
-        vault.prune_expired(cfg.vault_path, TRANSCRIPT_DIRS, cfg.transcript_retention_days)
+        vault.prune_expired(cfg.vault_path, cfg.transcript_dirs, cfg.transcript_retention_days)
 
     results: dict[str, SyncStats] = {}
     for spec in collection_specs(cfg):
