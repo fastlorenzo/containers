@@ -16,20 +16,25 @@ DEFAULT_EXCLUDES = (
     "4. Projects/Runbooks/drafts",
 )
 
-# Agent plumbing. Excluded from the curated collection wholesale; the
-# transcript subdirectories below are routed to the conversations collection
-# instead. Keep in sync with "8. OpenClaw/README.md" in the vault.
-AGENT_NAMESPACE = "8. OpenClaw"
+# Agent plumbing (AGENT_DIR). Excluded from the curated collection wholesale;
+# its transcript subdirectories are routed to the conversations collection
+# instead. Keep in sync with "<AGENT_DIR>/README.md" in the vault.
+DEFAULT_AGENT_DIR = "8. Agents"
 
-# Transcript sources, one per producer. Both land in the conversations
-# collection; the subdirectory name becomes the `source` frontmatter key.
-TRANSCRIPT_DIRS = (
-    f"{AGENT_NAMESPACE}/sessions/openclaw",
-    f"{AGENT_NAMESPACE}/sessions/webui",
-)
+# Former names of the agent folder (LEGACY_AGENT_DIRS). Still excluded from
+# every collection, so a device that re-creates the old folder during a
+# rename cannot leak agent plumbing into the curated index.
+DEFAULT_LEGACY_AGENT_DIRS = ("8. OpenClaw",)
 
-# Where Open WebUI chat exports are written before the sync loop picks them up.
-WEBUI_SESSIONS_DIR = f"{AGENT_NAMESPACE}/sessions/webui"
+# Transcript producers. Each is a subdirectory of `<AGENT_DIR>/sessions/`
+# feeding the conversations collection.
+TRANSCRIPT_SOURCES = ("openclaw", "webui")
+
+# Bearer tokens: BRAIN_CAPTURE_TOKEN (name "capture", the original variable)
+# plus one BRAIN_TOKEN_<NAME>=<value> per client, so each client can be
+# rotated or revoked on its own and logs can say which one was used.
+CAPTURE_TOKEN_ENV = "BRAIN_CAPTURE_TOKEN"
+TOKEN_ENV_PREFIX = "BRAIN_TOKEN_"
 
 # Quick capture. The Guide defines this as "Unsorted. Emptied weekly."
 INBOX_DIR = "0. Inbox"
@@ -70,6 +75,33 @@ def _env_sources(name: str) -> tuple[tuple[str, str], ...]:
     return tuple(sources)
 
 
+def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Comma- or newline-separated list; unset keeps the default, empty clears it."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return tuple(item.strip() for item in raw.replace(",", "\n").splitlines() if item.strip())
+
+
+def _env_tokens() -> tuple[tuple[str, str], ...]:
+    """Collect (name, value) bearer tokens from the environment.
+
+    Empty values are skipped so an unset optional key in a Secret does not
+    become a valid empty token. Values are never logged.
+    """
+    tokens: list[tuple[str, str]] = []
+    capture = os.environ.get(CAPTURE_TOKEN_ENV, "").strip()
+    if capture:
+        tokens.append(("capture", capture))
+    for key in sorted(os.environ):
+        if not key.startswith(TOKEN_ENV_PREFIX) or len(key) == len(TOKEN_ENV_PREFIX):
+            continue
+        value = os.environ[key].strip()
+        if value:
+            tokens.append((key[len(TOKEN_ENV_PREFIX) :].lower(), value))
+    return tuple(tokens)
+
+
 @dataclass
 class Config:
     vault_path: str
@@ -89,7 +121,9 @@ class Config:
     chat_min_turns: int
     transcript_retention_days: int
 
-    capture_token: str
+    # (name, value) pairs accepted as bearer tokens on /capture and /mcp.
+    # Empty means auth is off (local development only).
+    tokens: tuple[tuple[str, str], ...]
     bind_host: str
     bind_port: int
 
@@ -100,6 +134,28 @@ class Config:
     # lose that source.
     extra_sources: tuple[tuple[str, str], ...] = ()
     excludes: tuple[str, ...] = field(default=DEFAULT_EXCLUDES)
+    agent_dir: str = DEFAULT_AGENT_DIR
+    legacy_agent_dirs: tuple[str, ...] = DEFAULT_LEGACY_AGENT_DIRS
+
+    @property
+    def agent_excludes(self) -> tuple[str, ...]:
+        """The agent folder plus its former names, for the curated collection."""
+        return (self.agent_dir,) + tuple(d for d in self.legacy_agent_dirs if d != self.agent_dir)
+
+    @property
+    def legacy_excludes(self) -> tuple[str, ...]:
+        """Former agent folder names only, kept out of every collection."""
+        return tuple(d for d in self.legacy_agent_dirs if d != self.agent_dir)
+
+    @property
+    def transcript_dirs(self) -> tuple[str, ...]:
+        """Transcript sources, one per producer, under the current agent folder."""
+        return tuple(f"{self.agent_dir}/sessions/{source}" for source in TRANSCRIPT_SOURCES)
+
+    @property
+    def webui_sessions_dir(self) -> str:
+        """Where Open WebUI chat exports land before the sync loop picks them up."""
+        return f"{self.agent_dir}/sessions/webui"
 
 
 def load_config(*, require_webui: bool = True) -> Config:
@@ -138,9 +194,11 @@ def load_config(*, require_webui: bool = True) -> Config:
         export_chats=_env_bool("EXPORT_CHATS", True),
         chat_min_turns=_env_int("CHAT_MIN_TURNS", 4),
         transcript_retention_days=_env_int("TRANSCRIPT_RETENTION_DAYS", 90),
-        capture_token=os.environ.get("BRAIN_CAPTURE_TOKEN", ""),
+        tokens=_env_tokens(),
         bind_host=os.environ.get("BIND_HOST", "0.0.0.0"),
         bind_port=_env_int("BIND_PORT", 8770),
         dry_run=_env_bool("DRY_RUN", False),
         extra_sources=_env_sources("EXTRA_SOURCES"),
+        agent_dir=(os.environ.get("AGENT_DIR", "").strip().strip("/") or DEFAULT_AGENT_DIR),
+        legacy_agent_dirs=_env_list("LEGACY_AGENT_DIRS", DEFAULT_LEGACY_AGENT_DIRS),
     )

@@ -16,7 +16,7 @@ _SLUG_SPACE_RE = re.compile(r"[\s_-]+", re.UNICODE)
 def is_under(relpath: str, prefix: str) -> bool:
     """True if `relpath` is `prefix` itself or sits beneath it.
 
-    Compares whole path segments so that "8. OpenClaw" does not match a
+    Compares whole path segments so that "8. Agents" does not match a
     sibling directory whose name merely starts with it.
     """
     norm = relpath.replace(os.sep, "/").strip("/")

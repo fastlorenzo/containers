@@ -1,6 +1,6 @@
 """Export Open WebUI chats into the vault as transcripts.
 
-Written into `8. OpenClaw/sessions/webui/`, from where the normal sync pass
+Written into `<AGENT_DIR>/sessions/webui/` (config.Config.webui_sessions_dir), from where the normal sync pass
 picks them up like any other note — there is no separate ingestion path. The
 vault stays the one durable store, so `ob sync --continuous` carries chats to
 every Obsidian device alongside everything else.
@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import vault
-from .config import WEBUI_SESSIONS_DIR, Config
+from .config import Config
 from .state import State
 from .webui import WebUIClient
 
@@ -115,11 +115,11 @@ def render_transcript(chat: dict[str, Any], messages: list[dict[str, Any]]) -> s
     return "\n".join(front + body).strip() + "\n"
 
 
-def _transcript_relpath(chat: dict[str, Any]) -> str:
+def _transcript_relpath(cfg: Config, chat: dict[str, Any]) -> str:
     stamp = _as_datetime(chat.get("created_at")) or _as_datetime(chat.get("updated_at"))
     date = (stamp or datetime.now(tz=timezone.utc)).date().isoformat()
     slug = vault.slugify(str(chat.get("title") or "Untitled"))
-    return f"{WEBUI_SESSIONS_DIR}/{date} {slug}.md"
+    return f"{cfg.webui_sessions_dir}/{date} {slug}.md"
 
 
 async def export_chats(client: WebUIClient, cfg: Config, state: State) -> int:
@@ -161,7 +161,7 @@ async def export_chats(client: WebUIClient, cfg: Config, state: State) -> int:
             state.chats[chat_id] = {"updated_at": updated_at, "relpath": ""}
             continue
 
-        relpath = _transcript_relpath(chat)
+        relpath = _transcript_relpath(cfg, chat)
         previous = known.get("relpath")
         if previous and previous != relpath:
             # The chat was renamed; drop the stale file so the sync pass
