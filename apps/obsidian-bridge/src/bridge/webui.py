@@ -20,7 +20,25 @@ _CHAT_LIST_CANDIDATES = ("/api/v1/chats/list", "/api/v1/chats/")
 
 
 class WebUIError(RuntimeError):
-    pass
+    """An Open WebUI call that failed; `status` is set when the server answered."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def rejected(self) -> bool:
+        """The server refused the request outright (a 4xx that retrying won't fix).
+
+        Distinct from timeouts and 5xx: those may still complete server-side
+        (file/add embeds inline and keeps going after the client gives up).
+        """
+        return self.status is not None and 400 <= self.status < 500
+
+    @property
+    def duplicate(self) -> bool:
+        """Open WebUI already holds this exact text in the collection under another file id."""
+        return self.status == 400 and "Duplicate content" in str(self)
 
 
 class WebUIClient:
@@ -86,7 +104,8 @@ class WebUIClient:
                     if attempt == self._max_retries:
                         raise WebUIError(
                             f"{method} {path} -> {response.status_code} after "
-                            f"{attempt} attempts: {response.text[:300]}"
+                            f"{attempt} attempts: {response.text[:300]}",
+                            status=response.status_code,
                         )
                     retry_after = response.headers.get("retry-after")
                     wait = float(retry_after) if retry_after and retry_after.isdigit() else delay
@@ -100,7 +119,8 @@ class WebUIClient:
                     delay = min(delay * 2, 60.0)
                     continue
                 raise WebUIError(
-                    f"{method} {path} -> {response.status_code}: {response.text[:300]}"
+                    f"{method} {path} -> {response.status_code}: {response.text[:300]}",
+                    status=response.status_code,
                 )
 
             await asyncio.sleep(delay)
@@ -152,6 +172,24 @@ class WebUIClient:
         await self._request(
             "POST", f"/api/v1/knowledge/{kid}/file/add", json={"file_id": file_id}
         )
+
+    async def list_collection_files(self, kid: str) -> list[dict[str, Any]]:
+        """Every file attached to a collection (id, filename, hash, ...), all pages."""
+        files: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = await self._request(
+                "GET", f"/api/v1/knowledge/{kid}/files", params={"page": page}
+            )
+            payload = response.json()
+            items = (payload.get("items") or []) if isinstance(payload, dict) else payload
+            if not items:
+                return files
+            files += items
+            total = payload.get("total") if isinstance(payload, dict) else None
+            if total is None or len(files) >= total:
+                return files
+            page += 1
 
     async def remove_file_from_collection(self, kid: str, file_id: str) -> None:
         """Detach a file from a collection, tolerating an already-absent file."""

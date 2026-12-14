@@ -83,6 +83,63 @@ with TestClient(create_app(lifespan)) as client:
     assert status("brain.example.lan", origin="https://evil.example") == 403
     assert status("brain.example.lan", origin="https://brain.example.lan") == 200`
 
+// duplicateContentAdoptsIndexedCopy asserts that a note Open WebUI rejects as "Duplicate content"
+// (its current text is already embedded under a file id the state lost) is adopted rather than
+// failing forever: the matching attached copy is recorded, a superseded copy of the same note is
+// retired, unrelated files are untouched, and rejected uploads are deleted instead of left
+// orphaned in the file store on every pass. Open WebUI is an httpx MockTransport.
+const duplicateContentAdoptsIndexedCopy = `import asyncio, hashlib, json, os, tempfile, types
+import httpx
+from bridge.markdown import render_note
+from bridge.state import State
+from bridge.sync import CollectionSpec, sync_collection, upload_name
+from bridge.webui import WebUIClient
+vault = tempfile.mkdtemp()
+os.makedirs(os.path.join(vault, "7. Meetings"))
+for note in ("a", "b"):
+    with open(os.path.join(vault, "7. Meetings", note + ".md"), "w") as fh:
+        fh.write("met\n")
+sha = hashlib.sha256(render_note("7. Meetings/a.md", "met\n").encode()).hexdigest()
+name = upload_name("7. Meetings/a.md")
+attached = [{"id": "kept", "filename": name, "hash": sha},
+            {"id": "older", "filename": name, "hash": "0" * 64},
+            {"id": "manual", "filename": "Civadis event.md", "hash": "1" * 64}]
+uploads, removed, deleted = [], [], []
+def handler(req):
+    path = req.url.path
+    if req.method == "POST" and path == "/api/v1/files/":
+        uploads.append(("a" if name.encode() in req.content else "b") + str(len(uploads)))
+        return httpx.Response(200, json={"id": uploads[-1]})
+    if path.endswith("/file/add"):
+        if json.loads(req.content)["file_id"].startswith("b"):
+            return httpx.Response(400, json={"detail": "400: The content provided is empty."})
+        return httpx.Response(400, json={"detail": "400: Duplicate content detected. Please provide unique content to proceed."})
+    if path.endswith("/file/remove"):
+        removed.append(json.loads(req.content)["file_id"])
+    if req.method == "DELETE":
+        deleted.append(path.rsplit("/", 1)[-1])
+    if path == "/api/v1/knowledge/kid/files":
+        page = int(req.url.params.get("page", "1"))
+        return httpx.Response(200, json={"items": attached[(page - 1) * 2:page * 2], "total": len(attached)})
+    return httpx.Response(200, json={})
+client = WebUIClient("http://webui", "k")
+client._client = httpx.AsyncClient(base_url="http://webui", transport=httpx.MockTransport(handler))
+cfg = types.SimpleNamespace(dry_run=False, vault_path=vault, upload_delay_ms=0, state_path=vault + "/.s")
+state = State()
+state.collection("SB").kid = "kid"
+spec = CollectionSpec(name="SB", description="d")
+stats = asyncio.run(sync_collection(client, cfg, state, spec))
+files = state.collection("SB").files
+# a: Open WebUI already holds its current text under an untracked id -> adopt it, retire the
+# superseded copy, drop the rejected upload. b: a plain rejection still fails, without leaking.
+assert stats.failed == ["7. Meetings/b.md"], stats
+assert files["7. Meetings/a.md"].file_id == "kept", files
+assert removed == ["older"], removed
+assert sorted(deleted) == ["a0", "b1", "older"], deleted
+before = len(uploads)
+asyncio.run(sync_collection(client, cfg, state, spec))
+assert [u[0] for u in uploads[before:]] == ["b"], uploads`
+
 func Test(t *testing.T) {
 	image := helpers.GetTestImage("ghcr.io/fastlorenzo/obsidian-bridge:rolling")
 
@@ -96,4 +153,5 @@ func Test(t *testing.T) {
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", renderNoteStripsQueries)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", tokensAndAgentDir)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", mcpHostAllowlist)
+	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", duplicateContentAdoptsIndexedCopy)
 }
