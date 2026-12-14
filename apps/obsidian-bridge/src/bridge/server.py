@@ -14,10 +14,11 @@ from typing import Any
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
 from . import vault
-from .config import INBOX_DIR, Config
+from .config import DEFAULT_MCP_ALLOWED_HOSTS, DEFAULT_MCP_ALLOWED_ORIGINS, INBOX_DIR, Config
 from .state import State
 from .webui import WebUIClient
 
@@ -90,6 +91,19 @@ def match_token(tokens: tuple[tuple[str, str], ...], presented: str) -> str | No
         if hmac.compare_digest(candidate, value.encode()) and matched is None:
             matched = name
     return matched
+
+
+def transport_security(cfg: Config | None) -> TransportSecuritySettings:
+    """DNS-rebinding protection for the MCP transport, always on.
+
+    Only the allowlist comes from config: the gateway host and the Service
+    names must be listed, or the SDK answers 421 after the token check passed.
+    """
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(cfg.mcp_allowed_hosts if cfg else DEFAULT_MCP_ALLOWED_HOSTS),
+        allowed_origins=list(cfg.mcp_allowed_origins if cfg else DEFAULT_MCP_ALLOWED_ORIGINS),
+    )
 
 
 def _capture(cfg: Config, title: str, content: str, source_url: str | None) -> str:
@@ -222,5 +236,9 @@ def create_app(lifespan: Any) -> FastAPI:
         relpath = _capture(cfg, payload.title, payload.content, payload.source_url)
         return CaptureResponse(path=relpath, created=True)
 
+    # Must precede streamable_http_app(): its session manager is built on the
+    # first call and copies the security settings then.
+    mcp.settings.transport_security = transport_security(RUNTIME.cfg)
+    LOG.info("mcp allowed hosts: %s", ", ".join(mcp.settings.transport_security.allowed_hosts))
     app.mount("/mcp", mcp.streamable_http_app())
     return app
