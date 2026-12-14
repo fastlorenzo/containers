@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from . import vault
 from .config import Config
 from .markdown import render_note
-from .state import FileRecord, State, save_state
-from .webui import WebUIClient
+from .state import CollectionState, FileRecord, State, save_state
+from .webui import WebUIClient, WebUIError
 
 LOG = logging.getLogger("obsidian-bridge.sync")
 
@@ -100,6 +100,46 @@ def upload_name(relpath: str) -> str:
     return relpath.replace("/", "__")
 
 
+async def _adopt_indexed_copy(
+    client: WebUIClient,
+    entry: CollectionState,
+    relpath: str,
+    sha: str,
+    listing: list[list[dict]],
+) -> str | None:
+    """Recover a note Open WebUI rejects as "Duplicate content".
+
+    That rejection means the collection already embeds this exact text under
+    a file id the state lost — typically a file/add that outlived the
+    client's timeout and finished server-side after the bridge gave up. Re-
+    uploading can never succeed, so take over the attached copy whose hash
+    matches, and retire this note's other untracked copies: those are
+    superseded versions that would otherwise keep answering retrieval with
+    stale text. Copies sharing the current hash are left alone, because
+    Open WebUI's remove also drops every chunk carrying the removed file's hash.
+
+    `listing` caches the collection's files for the pass (one fetch, at most).
+    """
+    try:
+        if not listing:
+            listing.append(await client.list_collection_files(entry.kid))
+        name = upload_name(relpath)
+        tracked = {record.file_id for record in entry.files.values()}
+        mine = [f for f in listing[0] if f.get("filename") == name and f.get("id") not in tracked]
+        current = [f for f in mine if f.get("hash") == sha]
+        if not current:
+            return None
+        keep = str(min(current, key=lambda f: f.get("created_at") or 0)["id"])
+        for stale in (f for f in mine if f.get("hash") != sha):
+            LOG.info("retiring superseded copy %s of %s", stale["id"], relpath)
+            await client.remove_file_from_collection(entry.kid, stale["id"])
+            await client.delete_file(stale["id"])
+        return keep
+    except Exception as exc:  # noqa: BLE001 - recovery is best effort; the note just stays failed
+        LOG.warning("could not adopt indexed copy of %s: %s", relpath, exc)
+        return None
+
+
 async def sync_collection(
     client: WebUIClient,
     cfg: Config,
@@ -118,6 +158,7 @@ async def sync_collection(
 
     seen: set[str] = set()
     pending = 0
+    listing: list[list[dict]] = []
     root = spec.root or cfg.vault_path
 
     if not os.path.isdir(root):
@@ -154,12 +195,30 @@ async def sync_collection(
                 await client.delete_file(previous.file_id)
 
             file_id = await client.upload_file(upload_name(relpath), rendered.encode("utf-8"))
-            await client.add_file_to_collection(entry.kid, file_id)
         except Exception as exc:  # noqa: BLE001 - one bad note must not stop the pass
             LOG.warning("sync failed for %s: %s", relpath, exc)
             stats.failed.append(relpath)
             entry.files.pop(relpath, None)
             continue
+
+        try:
+            await client.add_file_to_collection(entry.kid, file_id)
+        except Exception as exc:  # noqa: BLE001 - one bad note must not stop the pass
+            adopted = None
+            if isinstance(exc, WebUIError) and exc.rejected:
+                # Refused outright, so the upload was never attached: drop it
+                # rather than leave one orphan in the file store per pass.
+                # Timeouts and 5xx keep it, since the add may still finish.
+                await client.delete_file(file_id)
+                if exc.duplicate:
+                    adopted = await _adopt_indexed_copy(client, entry, relpath, sha, listing)
+            if adopted is None:
+                LOG.warning("sync failed for %s: %s", relpath, exc)
+                stats.failed.append(relpath)
+                entry.files.pop(relpath, None)
+                continue
+            LOG.info("adopted indexed copy %s for %s", adopted, relpath)
+            file_id = adopted
 
         entry.files[relpath] = FileRecord(sha=sha, file_id=file_id)
         stats.updated += 1 if previous else 0
