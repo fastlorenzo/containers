@@ -209,7 +209,18 @@ async def sync_collection(
                 # Refused outright, so the upload was never attached: drop it
                 # rather than leave one orphan in the file store per pass.
                 # Timeouts and 5xx keep it, since the add may still finish.
-                await client.delete_file(file_id)
+                # The delete is guarded too: an error escaping it here would
+                # otherwise abort the whole pass instead of failing one note.
+                try:
+                    await client.delete_file(file_id)
+                except Exception as delete_exc:  # noqa: BLE001 - same rule as above
+                    LOG.warning(
+                        "sync failed for %s: %s; deleting rejected upload %s also failed: %s",
+                        relpath, exc, file_id, delete_exc,
+                    )
+                    stats.failed.append(relpath)
+                    entry.files.pop(relpath, None)
+                    continue
                 if exc.duplicate:
                     adopted = await _adopt_indexed_copy(client, entry, relpath, sha, listing)
             if adopted is None:

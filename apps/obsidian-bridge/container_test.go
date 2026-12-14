@@ -140,6 +140,42 @@ before = len(uploads)
 asyncio.run(sync_collection(client, cfg, state, spec))
 assert [u[0] for u in uploads[before:]] == ["b"], uploads`
 
+// rejectedUploadDeleteFailureFailsOneNote asserts that when Open WebUI rejects a note's file/add
+// and deleting that rejected upload then fails too, only that note is counted as failed: the pass
+// goes on and syncs the notes after it. delete_file is replaced so the error reaches sync.py
+// whatever the client itself swallows. Open WebUI is an httpx MockTransport.
+const rejectedUploadDeleteFailureFailsOneNote = `import asyncio, json, os, tempfile, types
+import httpx
+from bridge.state import State
+from bridge.sync import CollectionSpec, sync_collection
+from bridge.webui import WebUIClient, WebUIError
+vault = tempfile.mkdtemp()
+os.makedirs(os.path.join(vault, "7. Meetings"))
+for note in ("a", "b", "c"):
+    with open(os.path.join(vault, "7. Meetings", note + ".md"), "w") as fh:
+        fh.write(note + "\n")
+uploads = []
+def handler(req):
+    if req.method == "POST" and req.url.path == "/api/v1/files/":
+        uploads.append("up" + str(len(uploads)))
+        return httpx.Response(200, json={"id": uploads[-1]})
+    if req.url.path.endswith("/file/add") and json.loads(req.content)["file_id"] == "up0":
+        return httpx.Response(400, json={"detail": "400: The content provided is empty."})
+    return httpx.Response(200, json={})
+client = WebUIClient("http://webui", "k")
+client._client = httpx.AsyncClient(base_url="http://webui", transport=httpx.MockTransport(handler))
+async def delete_file(file_id):
+    raise WebUIError("DELETE /api/v1/files/" + file_id + " -> 503", status=503)
+client.delete_file = delete_file
+cfg = types.SimpleNamespace(dry_run=False, vault_path=vault, upload_delay_ms=0, state_path=vault + "/.s")
+state = State()
+state.collection("SB").kid = "kid"
+stats = asyncio.run(sync_collection(client, cfg, state, CollectionSpec(name="SB", description="d")))
+files = state.collection("SB").files
+assert stats.failed == ["7. Meetings/a.md"], stats
+assert stats.added == 2, stats
+assert sorted(files) == ["7. Meetings/b.md", "7. Meetings/c.md"], files`
+
 func Test(t *testing.T) {
 	image := helpers.GetTestImage("ghcr.io/fastlorenzo/obsidian-bridge:rolling")
 
@@ -154,4 +190,5 @@ func Test(t *testing.T) {
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", tokensAndAgentDir)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", mcpHostAllowlist)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", duplicateContentAdoptsIndexedCopy)
+	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", rejectedUploadDeleteFailureFailsOneNote)
 }
