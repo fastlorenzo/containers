@@ -124,6 +124,26 @@ def env_endpoints(environment: str) -> tuple[str, str] | None:
     return None
 
 
+def env_holmes_api_key(environment: str) -> str | None:
+    """Return the Holmes API key for an Alerta environment, or None if unset.
+
+    Holmes (chart apiAuth) rejects every request but /healthz and /readyz
+    without it. Unset or blank means "send no credential", which is the
+    behaviour against a Holmes that has API auth disabled.
+    """
+    key = os.environ.get(f"HOLMES_API_KEY_{env_var_suffix(environment)}", "").strip()
+    return key or None
+
+
+def configured_holmes_key_envs() -> list[str]:
+    """Names (never values) of the HOLMES_API_KEY_<X> variables that are set."""
+    return sorted(
+        name
+        for name, value in os.environ.items()
+        if name.startswith("HOLMES_API_KEY_") and value.strip()
+    )
+
+
 def severity_rank(severity: str) -> int:
     try:
         return len(_SEVERITY_ORDER) - _SEVERITY_ORDER.index(severity)
@@ -182,10 +202,23 @@ def put_alert_note(session: requests.Session, cfg: Config, alert_id: str, text: 
 # --------------------------------------------------------------------------
 
 
-def call_holmes(session: requests.Session, holmes_url: str, prompt: str, timeout: int) -> str:
+def _holmes_headers(api_key: str | None) -> dict[str, str] | None:
+    # X-API-Key is the header Holmes checks first (holmes/utils/auth.py); it
+    # also accepts "Authorization: Bearer <key>".
+    return {"X-API-Key": api_key} if api_key else None
+
+
+def call_holmes(
+    session: requests.Session,
+    holmes_url: str,
+    prompt: str,
+    timeout: int,
+    api_key: str | None = None,
+) -> str:
     resp = session.post(
         f"{holmes_url}/api/chat",
         json={"ask": prompt, "request_source": "episode_poller"},
+        headers=_holmes_headers(api_key),
         timeout=timeout,
     )
     resp.raise_for_status()
@@ -491,7 +524,9 @@ def process_incident(
     prompt = build_prompt(env, incident_id, members, other_alerts)
 
     try:
-        analysis = call_holmes(session, holmes_url, prompt, cfg.holmes_timeout)
+        analysis = call_holmes(
+            session, holmes_url, prompt, cfg.holmes_timeout, env_holmes_api_key(env)
+        )
     except (requests.RequestException, KeyError, ValueError) as exc:
         LOG.error("incident %s: holmes investigation failed: %s", incident_id, exc)
         record_attempt_failure(session, cfg, members, incident_id)
@@ -657,6 +692,10 @@ def main() -> None:
         cfg.holmes_timeout,
         cfg.retry_marked_after,
         ",".join(sorted(cfg.severities)),
+    )
+    LOG.info(
+        "holmes api keys configured: %s",
+        ",".join(configured_holmes_key_envs()) or "none",
     )
 
     poll_count = 0
