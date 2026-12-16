@@ -98,6 +98,16 @@
       ignoreTests: false,
     },
     {
+      // Claude Code ships several releases a week. Each bump rebuilds
+      // hermes-agent, k8s-home auto-merges own-image digests, and every new
+      // digest restarts the hermes-web pod (strategy Recreate). One bump a
+      // week keeps that to a single restart.
+      description: ["Weekly Claude Code updates (hermes-agent)"],
+      matchDatasources: ["npm"],
+      matchPackageNames: ["@anthropic-ai/claude-code"],
+      schedule: ["before 6am on monday"],
+    },
+    {
       description: ["Allowed Ubuntu Version for Base Images"],
       matchDatasources: ["docker"],
       matchPackageNames: ["/ubuntu/"],
