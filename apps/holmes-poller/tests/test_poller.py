@@ -42,10 +42,13 @@ class FakeSession:
     `alerts` is what Alerta's GET /alerts returns (run_cycle tests).
     """
 
-    def __init__(self, holmes_status=200, alerts=None, analysis="root cause"):
+    def __init__(self, holmes_status=200, alerts=None, analysis="root cause", chat_payload=None, slack_status=200):
         self.holmes_status = holmes_status
         self.alerts = alerts or []
         self.analysis = analysis
+        # Full /api/chat body (e.g. with metadata); default {"analysis": ...}.
+        self.chat_payload = chat_payload
+        self.slack_status = slack_status
         self.posts = []
         self.puts = []
 
@@ -55,8 +58,9 @@ class FakeSession:
     def post(self, url, json=None, headers=None, timeout=None):
         self.posts.append({"url": url, "json": json, "headers": headers})
         if url.endswith("/api/chat"):
-            return FakeResponse(self.holmes_status, payload={"analysis": self.analysis}, url=url)
-        return FakeResponse(200)
+            payload = self.chat_payload if self.chat_payload is not None else {"analysis": self.analysis}
+            return FakeResponse(self.holmes_status, payload=payload, url=url)
+        return FakeResponse(self.slack_status, url=url)
 
     def put(self, url, json=None, headers=None, timeout=None):
         self.puts.append({"url": url, "json": json})
@@ -575,3 +579,252 @@ def test_startup_line_lists_every_limit(base_env):
     for name in _LIMIT_VARS + ("SEVERITIES",):
         assert f"{name}=" in line
     assert "alerta-key" not in line
+
+
+# --- non-answers (0.4.1) -------------------------------------------------------
+
+# The exact reply Holmes 0.49 gave on 2026-12-17 when coder (the fallback
+# model) ran out of context: HTTP 200, this text as `analysis`.
+LENGTH_REPLY = (
+    "The model ended its turn without an answer (finish_reason: length). "
+    "Try the request again."
+)
+# The same reply with the response fields Holmes sends alongside it.
+LENGTH_PAYLOAD = {
+    "analysis": LENGTH_REPLY,
+    "conversation_history": [],
+    "metadata": {
+        "finish_reason": "length",
+        "usage": {"prompt_tokens": 129917, "completion_tokens": 1155, "total_tokens": 131072},
+        "max_tokens": 200000,
+        "max_output_tokens": 64000,
+    },
+}
+
+
+def _attrs(session):
+    return [p["json"]["attributes"] for p in session.puts if "attributes" in p["json"]]
+
+
+def _notes(session):
+    return [p for p in session.puts if p["url"].endswith("/note")]
+
+
+def _rca_posts(session):
+    return [p for p in _slack_posts(session) if ":mag:" in p["json"]["text"]]
+
+
+def _recur_keys(r):
+    return [k for k in r.store if k.startswith("holmes:recur:")]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"analysis": LENGTH_REPLY}, LENGTH_PAYLOAD],
+    ids=["text-only", "with-metadata"],
+)
+def test_exact_length_reply_is_a_failed_investigation(k8s_infra_env, cfg, payload):
+    r = FakeRedis()
+    session = FakeSession(alerts=[ksm_job_failed("j1")], chat_payload=payload)
+    _cycle(session, r, cfg)
+
+    assert len(_chat_posts(session)) == 1
+    assert _rca_posts(session) == []          # no Slack "analysis" post
+    assert _slack_posts(session) == []        # attempt 1 of 3: nothing to announce yet
+    assert _recur_keys(r) == []               # nothing in recurrence memory
+    assert _notes(session) == []              # no analysis note on the alert
+    (attrs,) = _attrs(session)
+    assert "holmesInvestigated" not in attrs  # not marked investigated
+    assert attrs["holmesAttempts"] == "1"
+    assert "finish_reason=length" in attrs["holmesLastFailure"]
+    # The run happened, so it is charged, and counted as a non-answer.
+    assert poller.get_daily_budget_spent(r) == 1
+    assert r.hgetall(poller._no_answer_key())["count"] == "1"
+
+
+def test_non_answer_is_retried_and_a_later_answer_is_stored(k8s_infra_env, cfg):
+    r = FakeRedis()
+    _cycle(FakeSession(alerts=[ksm_job_failed("j1")], chat_payload=LENGTH_PAYLOAD), r, cfg)
+    r.advance(cfg.cooldown_seconds + 1)
+    retry_alert = ksm_job_failed("j1")
+    retry_alert["attributes"] = {"holmesAttempts": "1"}
+    ok = FakeSession(alerts=[retry_alert], analysis="the fleet job lacks a secret")
+    _cycle(ok, r, cfg)
+    assert len(_chat_posts(ok)) == 1
+    assert len(_rca_posts(ok)) == 1
+    assert _recur_keys(r)
+    assert any(a.get("holmesInvestigated") == "true" for a in _attrs(ok))
+
+
+@pytest.mark.parametrize("analysis", ["", "   \n\t "])
+def test_empty_or_whitespace_reply_is_a_non_answer(k8s_infra_env, cfg, analysis):
+    r = FakeRedis()
+    session = FakeSession(analysis=analysis)
+    poller.process_incident(session, r, cfg, "k8s-infra", [dict(ALERT)], [])
+    assert _slack_posts(session) == []
+    assert "holmesInvestigated" not in _attrs(session)[0]
+    assert _attrs(session)[0]["holmesLastFailure"] == "Holmes returned an empty reply"
+
+
+def test_missing_analysis_field_is_a_non_answer():
+    assert poller.non_answer_reason({"metadata": {"finish_reason": "stop"}}) == "Holmes returned an empty reply"
+    assert poller.non_answer_reason(["not", "a", "dict"]) == "Holmes reply was not a JSON object"
+
+
+def test_finish_reason_length_counts_even_with_partial_text():
+    payload = {"analysis": "## Root cause\nThe DaemonSet is", "metadata": {"finish_reason": "length"}}
+    reason = poller.non_answer_reason(payload)
+    assert reason is not None and "finish_reason=length" in reason
+
+
+@pytest.mark.parametrize("finish_reason", ["content_filter", "refusal"])
+def test_provider_refusal_is_a_non_answer(finish_reason):
+    text = (
+        "The model declined to answer this request: its provider stopped the response "
+        f"(finish_reason: {finish_reason}). Rephrase the request or use a different model."
+    )
+    assert f"finish_reason={finish_reason}" in poller.non_answer_reason({"analysis": text})
+    assert "refused" in poller.non_answer_reason(
+        {"analysis": "x", "metadata": {"finish_reason": finish_reason}}
+    )
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"finish_reason": "stop"}, {"finish_reason": "tool_calls"}])
+def test_real_analysis_is_an_answer(metadata):
+    payload = {"analysis": "Root cause: the collector image lacks /etc/os-release.", "metadata": metadata}
+    assert poller.non_answer_reason(payload) is None
+
+
+def test_reason_carries_holmes_token_accounting():
+    reason = poller.non_answer_reason(LENGTH_PAYLOAD)
+    assert "last prompt 129,917 tokens against the 200,000 Holmes assumed" in reason
+    # Only Holmes' fixed vocabulary and numbers, never the reply text.
+    assert "Try the request again" not in reason
+
+
+def test_call_holmes_raises_on_non_answer():
+    with pytest.raises(poller.HolmesNoAnswer) as info:
+        poller.call_holmes(FakeSession(chat_payload=LENGTH_PAYLOAD), "http://holmes", "p", 5)
+    assert "finish_reason=length" in info.value.reason
+
+
+def _exhausted_alert(alert_id="a1", update_time=OLD, notified=None):
+    alert = dict(ALERT, id=alert_id, createTime=OLD, receiveTime=OLD, updateTime=update_time)
+    alert["attributes"] = {"holmesAttempts": str(2)}
+    if notified:
+        alert["attributes"]["holmesFailureNotified"] = notified
+    return alert
+
+
+def test_exhausted_non_answers_post_one_short_line(k8s_infra_env, cfg):
+    r = FakeRedis()
+    session = FakeSession(chat_payload=LENGTH_PAYLOAD)
+    poller.process_incident(session, r, cfg, "k8s-infra", [_exhausted_alert()], [])
+
+    (line,) = _slack_posts(session)
+    text = line["json"]["text"]
+    assert "no answer" in text and "finish_reason=length" in text
+    assert "3 attempt(s)" in text and "retried in 6h" in text
+    assert LENGTH_REPLY not in text and "\n" not in text
+    (attrs,) = _attrs(session)
+    assert attrs["holmesInvestigated"] == "failed"
+    assert attrs["holmesFailureNotified"] == "2026-01-01T00:00:00Z"
+    assert _recur_keys(r) == []
+
+
+def test_exhausted_line_is_posted_once_per_episode(k8s_infra_env, cfg):
+    # Same episode, next retry round after the failed mark expired.
+    same = FakeSession(chat_payload=LENGTH_PAYLOAD)
+    poller.process_incident(same, FakeRedis(), cfg, "k8s-infra", [_exhausted_alert(notified="2026-01-01T00:00:00Z")], [])
+    assert _slack_posts(same) == []
+    assert _attrs(same)[0]["holmesInvestigated"] == "failed"
+
+    # The alert closed and reopened: a new episode is announced again.
+    reopened = FakeSession(chat_payload=LENGTH_PAYLOAD)
+    alert = _exhausted_alert(update_time="2026-01-02T00:00:00.000Z", notified="2026-01-01T00:00:00Z")
+    poller.process_incident(reopened, FakeRedis(), cfg, "k8s-infra", [alert], [])
+    assert len(_slack_posts(reopened)) == 1
+
+
+def test_failed_slack_post_leaves_the_episode_unannounced(k8s_infra_env, cfg):
+    session = FakeSession(chat_payload=LENGTH_PAYLOAD, slack_status=500)
+    poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [_exhausted_alert()], [])
+    (attrs,) = _attrs(session)
+    assert attrs["holmesInvestigated"] == "failed"
+    assert "holmesFailureNotified" not in attrs
+
+
+def test_holmes_error_is_not_charged_but_is_announced_when_exhausted(k8s_infra_env, cfg):
+    r = FakeRedis()
+    session = FakeSession(holmes_status=500, chat_payload={"detail": "Connection error."})
+    poller.process_incident(session, r, cfg, "k8s-infra", [_exhausted_alert()], [])
+    assert poller.get_daily_budget_spent(r) == 0
+    (line,) = _slack_posts(session)
+    assert "Holmes returned HTTP 500" in line["json"]["text"]
+    assert "Connection error" not in line["json"]["text"]
+
+
+def test_compaction_failure_500_is_charged_as_a_non_answer(k8s_infra_env, cfg):
+    detail = (
+        "Conversation history compaction failed to reduce tokens sufficiently. Current: "
+        "85000 tokens + 16384 max output = 101384, but context window is 96000. "
+        "Please start a new conversation."
+    )
+    r = FakeRedis()
+    session = FakeSession(holmes_status=500, chat_payload={"detail": detail})
+    poller.process_incident(session, r, cfg, "k8s-infra", [dict(ALERT)], [])
+    assert poller.get_daily_budget_spent(r) == 1
+    assert _attrs(session)[0]["holmesLastFailure"].startswith("context window exceeded")
+    assert "holmesInvestigated" not in _attrs(session)[0]
+
+
+def test_timeout_reason_names_the_setting():
+    assert poller.holmes_failure_reason(requests.ReadTimeout(), 1800) == (
+        "Holmes did not answer within HOLMES_TIMEOUT=1800s"
+    )
+
+
+def test_failure_line_never_carries_the_key(k8s_infra_env, cfg):
+    k8s_infra_env.setenv("HOLMES_API_KEY_K8S_INFRA", FAKE_KEY)
+    session = FakeSession(holmes_status=401)
+    poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [_exhausted_alert()], [])
+    (line,) = _slack_posts(session)
+    assert FAKE_KEY not in line["json"]["text"]
+    assert "HTTP 401" in line["json"]["text"]
+
+
+def test_non_answers_cannot_loop_past_the_daily_budget(k8s_infra_env, cfg):
+    r = FakeRedis()
+    calls = 0
+    for n in range(12):
+        session = FakeSession(chat_payload=LENGTH_PAYLOAD)
+        poller.process_incident(session, r, cfg, "k8s-infra", [dict(ALERT, id=f"a{n}")], [])
+        calls += len(_chat_posts(session))
+    assert calls == cfg.daily_budget
+
+
+def test_budget_spent_on_non_answers_is_announced_once_per_day(k8s_infra_env, cfg):
+    cfg.daily_budget = 1
+    r = FakeRedis()
+    poller.process_incident(FakeSession(chat_payload=LENGTH_PAYLOAD), r, cfg, "k8s-infra", [dict(ALERT)], [])
+
+    skipped = FakeSession()
+    poller.process_incident(skipped, r, cfg, "k8s-infra", [dict(ALERT, id="a2")], [])
+    assert _chat_posts(skipped) == []
+    (notice,) = _slack_posts(skipped)
+    assert "stopped for today" in notice["json"]["text"]
+    assert "1 of today's runs produced no answer" in notice["json"]["text"]
+    assert _attrs(skipped)[0]["holmesInvestigated"] == "skipped-budget"
+
+    again = FakeSession()
+    poller.process_incident(again, r, cfg, "k8s-infra", [dict(ALERT, id="a3")], [])
+    assert _slack_posts(again) == []
+
+
+def test_budget_spent_on_analyses_posts_no_notice(k8s_infra_env, cfg):
+    cfg.daily_budget = 1
+    r = FakeRedis()
+    poller.process_incident(FakeSession(), r, cfg, "k8s-infra", [dict(ALERT)], [])
+    skipped = FakeSession()
+    poller.process_incident(skipped, r, cfg, "k8s-infra", [dict(ALERT, id="a2")], [])
+    assert _slack_posts(skipped) == []
