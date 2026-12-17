@@ -17,9 +17,12 @@ setting; the start-up log line prints the effective values):
                                 is repeat N and carry the stored analysis.
                                 0 disables.
   COOLDOWN_SECONDS (3600)       Per (environment, event, resource) fingerprint.
-  DAILY_BUDGET (20)             Investigations per UTC day, charged on success.
-  MAX_ATTEMPTS (3)              Failed Holmes calls before an alert is marked
-                                `failed`.
+  DAILY_BUDGET (20)             Investigations per UTC day, charged when Holmes
+                                completes a run: an analysis, or a run that
+                                ended without one (the LLM spend happened).
+  MAX_ATTEMPTS (3)              Failed Holmes calls (errors and runs without an
+                                answer) before an alert is marked `failed`;
+                                Slack then gets one line saying why.
   RETRY_MARKED_AFTER (21600)    Age at which a `failed` / `skipped-budget` mark
                                 expires. 0 keeps marks forever.
   MAX_ALERTS_PER_INCIDENT (5)   Alerts per investigation (0 = no cap).
@@ -274,6 +277,79 @@ def _holmes_headers(api_key: str | None) -> dict[str, str] | None:
     return {"X-API-Key": api_key} if api_key else None
 
 
+class HolmesNoAnswer(Exception):
+    """Holmes completed the run (HTTP 200) but its reply is not an analysis.
+
+    The LLM calls behind it were made, so unlike a failed request this is
+    charged to the daily budget; otherwise it takes the failure path.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+# Holmes ends a run whose last LLM turn produced no text with a 200 and a
+# placeholder `analysis` (holmes/core/tool_calling_llm.py
+# _empty_answer_message, Holmes 0.49), and reports the last turn's
+# finish_reason in `metadata.finish_reason`. "length" there means the turn
+# ran out of tokens: context window full, or the answer itself cut off.
+_NON_ANSWER_FINISH_REASONS = ("length", "content_filter", "refusal")
+# Text fallback, for a Holmes that does not return metadata.finish_reason.
+_NON_ANSWER_PREFIXES = (
+    "The model ended its turn without an answer",
+    "The model declined to answer this request",
+)
+_FINISH_REASON_IN_TEXT = re.compile(r"finish_reason: (\w+)")
+
+
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def non_answer_reason(payload: Any) -> str | None:
+    """Why a Holmes /api/chat reply is not an analysis, or None if it is one.
+
+    Decided from the response fields first (metadata.finish_reason), then
+    from the text: empty / whitespace-only, or Holmes' own no-answer
+    placeholder. The reason is a short operator-facing line built from
+    numbers and Holmes' fixed vocabulary only, never from the reply text.
+    """
+    if not isinstance(payload, dict):
+        return "Holmes reply was not a JSON object"
+    analysis = payload.get("analysis")
+    if not isinstance(analysis, str) or not analysis.strip():
+        return "Holmes returned an empty reply"
+    metadata = payload.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    finish_reason = metadata.get("finish_reason")
+    if not isinstance(finish_reason, str) and analysis.strip().startswith(_NON_ANSWER_PREFIXES):
+        match = _FINISH_REASON_IN_TEXT.search(analysis)
+        finish_reason = match.group(1) if match else "unknown"
+    if finish_reason not in _NON_ANSWER_FINISH_REASONS and not analysis.strip().startswith(
+        _NON_ANSWER_PREFIXES
+    ):
+        return None
+
+    if finish_reason == "length":
+        reason = (
+            "the model ran out of tokens before answering (finish_reason=length): "
+            "context window exceeded or output limit reached"
+        )
+    elif finish_reason in ("content_filter", "refusal"):
+        reason = f"the model's provider refused to answer (finish_reason={finish_reason})"
+    else:
+        reason = f"the model ended its turn without an answer (finish_reason={finish_reason})"
+    usage = metadata.get("usage")
+    prompt_tokens = _int_or_none(usage.get("prompt_tokens")) if isinstance(usage, dict) else None
+    window = _int_or_none(metadata.get("max_tokens"))
+    if prompt_tokens is not None:
+        reason += f"; last prompt {prompt_tokens:,} tokens"
+        if window is not None:
+            reason += f" against the {window:,} Holmes assumed"
+    return reason
+
+
 def call_holmes(
     session: requests.Session,
     holmes_url: str,
@@ -281,6 +357,7 @@ def call_holmes(
     timeout: int,
     api_key: str | None = None,
 ) -> str:
+    """Return Holmes' analysis; raise HolmesNoAnswer if the reply is not one."""
     resp = session.post(
         f"{holmes_url}/api/chat",
         json={"ask": prompt, "request_source": "episode_poller"},
@@ -288,7 +365,50 @@ def call_holmes(
         timeout=timeout,
     )
     resp.raise_for_status()
-    return resp.json()["analysis"]
+    payload = resp.json()
+    reason = non_answer_reason(payload)
+    if reason is not None:
+        raise HolmesNoAnswer(reason)
+    return payload["analysis"]
+
+
+# A failed request that is really a finished run without an answer: Holmes
+# answers HTTP 500 when compaction cannot bring the conversation under its
+# window. Charged like a non-answer (see process_incident).
+_CONTEXT_EXCEEDED = "context window exceeded"
+
+
+def holmes_failure_reason(exc: Exception, holmes_timeout: int) -> str:
+    """A short, secret-free reason for a failed Holmes request (for Slack/Alerta).
+
+    Built from the status code and Holmes' fixed error vocabulary, never by
+    echoing the error body or the request URL.
+    """
+    if isinstance(exc, requests.Timeout):
+        return f"Holmes did not answer within HOLMES_TIMEOUT={holmes_timeout}s"
+    if isinstance(exc, requests.HTTPError):
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        detail = ""
+        try:
+            body = response.json() if response is not None else None
+            detail = body.get("detail", "") if isinstance(body, dict) else ""
+        except (ValueError, AttributeError):
+            detail = ""
+        if isinstance(detail, str) and (
+            "compaction failed" in detail or "exceeds the context window" in detail
+        ):
+            # Holmes' CompactionInsufficientError (input_context_window_limiter.py).
+            return (
+                f"{_CONTEXT_EXCEEDED}: Holmes could not compact the "
+                f"investigation below its window (HTTP {status})"
+            )
+        return f"Holmes returned HTTP {status}"
+    if isinstance(exc, requests.ConnectionError):
+        return "Holmes was unreachable"
+    if isinstance(exc, (KeyError, ValueError)):
+        return "Holmes reply was not valid JSON with an analysis"
+    return f"Holmes request failed ({type(exc).__name__})"
 
 
 def post_slack(session: requests.Session, webhook_url: str, text: str) -> None:
@@ -332,7 +452,8 @@ def get_daily_budget_spent(r: "redis.Redis") -> int:
 def charge_daily_budget(r: "redis.Redis") -> int:
     """Charge one investigation against today's budget and return the new total.
 
-    Charged only once Holmes has actually produced an analysis. Charging on
+    Charged only once Holmes has run an investigation to its end: an
+    analysis, or a run without an answer (record_non_answer). Charging on
     attempt instead lets a systematically failing pipeline (Holmes down, a
     liveness probe killing the poller mid-call, a gateway rejecting the
     request) exhaust the daily cap without a single RCA ever being produced,
@@ -342,6 +463,62 @@ def charge_daily_budget(r: "redis.Redis") -> int:
     if count == 1:
         r.expire(_budget_key(), 90000)
     return count
+
+
+# A run that ends without an answer still spent its LLM calls, so it is
+# charged like an analysis: the budget stays the cap on Holmes runs per day
+# and a model that keeps failing cannot turn retries into unbounded spend.
+# The price is that such runs can use the day's budget up, so they are
+# counted here and the first budget skip of the day in an environment says
+# so in Slack (see notify_budget_spent_on_non_answers).
+
+
+def _no_answer_key() -> str:
+    return f"holmes:no-answer:{datetime.now(timezone.utc).strftime('%Y-%m-%d')}"
+
+
+def record_non_answer(r: "redis.Redis", reason: str) -> None:
+    key = _no_answer_key()
+    r.hincrby(key, "count", 1)
+    r.hset(key, mapping={"lastReason": reason})
+    r.expire(key, 90000)
+
+
+def notify_budget_spent_on_non_answers(
+    session: requests.Session,
+    r: "redis.Redis",
+    cfg: Config,
+    env: str,
+    slack_webhook: str,
+    budget_spent: int,
+) -> None:
+    """Once per environment and UTC day: say that runs without an answer used the budget.
+
+    Without this, a day whose budget went on non-answers would silently mark
+    every later alert skipped-budget. Nothing is posted when no run of the
+    day ended without an answer (a budget spent on analyses is visible in
+    the RCA headers already).
+    """
+    stats = r.hgetall(_no_answer_key())
+    try:
+        no_answers = int(stats.get("count", 0) or 0)
+    except (TypeError, ValueError):
+        no_answers = 0
+    if no_answers <= 0:
+        return
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not r.set(f"holmes:budget-notice:{env}:{day}", "1", nx=True, ex=90000):
+        return
+    text = (
+        f":warning: *AI RCA stopped for today* — env {env}: daily budget "
+        f"{budget_spent}/{cfg.daily_budget} spent and {no_answers} of today's runs "
+        f"produced no answer (last: {stats.get('lastReason', 'unknown')}). New alerts "
+        f"are marked skipped-budget and retried after the UTC day rolls over."
+    )
+    try:
+        post_slack(session, slack_webhook, text)
+    except requests.RequestException as exc:
+        LOG.error("env %s: slack post of the budget notice failed: %s", env, exc)
 
 
 # --------------------------------------------------------------------------
@@ -790,19 +967,80 @@ def build_repeat_text(alert: dict[str, Any], rec: Recurrence, window_seconds: in
 # --------------------------------------------------------------------------
 
 
+def _episode_stamp(alert: dict[str, Any]) -> str:
+    """Identifies the alert's current open period (see open_since)."""
+    since = open_since(alert)
+    return since.strftime("%Y-%m-%dT%H:%M:%SZ") if since else "unknown"
+
+
+def build_gave_up_text(
+    incident_id: str, env: str, alerts: list[dict], reason: str, cfg: Config
+) -> str:
+    events = ", ".join(sorted({a.get("event", "") for a in alerts}))
+    retry = (
+        f"retried in {cfg.retry_marked_after // 3600}h"
+        if cfg.retry_marked_after > 0
+        else "not retried automatically"
+    )
+    return (
+        f":x: *AI RCA: no answer* `{incident_id}` — {events}, env {env}: "
+        f"{cfg.max_attempts} attempt(s) produced no analysis. Last: {reason}. "
+        f"Alert marked failed, {retry}."
+    )
+
+
 def record_attempt_failure(
-    session: requests.Session, cfg: Config, members: list[dict], incident_id: str
+    session: requests.Session,
+    cfg: Config,
+    members: list[dict],
+    incident_id: str,
+    reason: str = "",
+    slack_webhook: str | None = None,
 ) -> None:
+    """Count a failed attempt on every member; mark `failed` at MAX_ATTEMPTS.
+
+    When an alert runs out of attempts, Slack gets one short line with the
+    reason, once per episode: the alert remembers the episode it was
+    announced for (holmesFailureNotified), so the retry round that follows
+    an expired mark does not announce the same episode again.
+    """
+    updates: list[tuple[dict, dict[str, str]]] = []
+    to_announce: list[dict] = []
     for alert in members:
-        current = int(alert.get("attributes", {}).get("holmesAttempts", 0) or 0)
+        alert_attributes = alert.get("attributes", {}) or {}
+        current = int(alert_attributes.get("holmesAttempts", 0) or 0)
         attempts = current + 1
         attributes = {"holmesAttempts": str(attempts)}
+        if reason:
+            attributes["holmesLastFailure"] = reason[:300]
         if attempts >= cfg.max_attempts:
             # Suppress the alert, but stamp when — mark_has_expired() lets it
             # back in after RETRY_MARKED_AFTER so a transient outage cannot
             # disqualify an alert permanently.
             attributes["holmesInvestigated"] = "failed"
             attributes["holmesMarkedAt"] = _now_iso()
+            if alert_attributes.get("holmesFailureNotified") != _episode_stamp(alert):
+                to_announce.append(alert)
+        updates.append((alert, attributes))
+
+    if to_announce and slack_webhook:
+        env = to_announce[0].get("environment", "")
+        try:
+            post_slack(
+                session,
+                slack_webhook,
+                build_gave_up_text(incident_id, env, to_announce, reason or "unknown", cfg),
+            )
+        except requests.RequestException as exc:
+            # Not stamped: the next exhaustion of this episode tries again.
+            LOG.error("incident %s: slack post of the no-answer line failed: %s", incident_id, exc)
+        else:
+            announced = {a["id"] for a in to_announce}
+            for alert, attributes in updates:
+                if alert["id"] in announced:
+                    attributes["holmesFailureNotified"] = _episode_stamp(alert)
+
+    for alert, attributes in updates:
         try:
             put_alert_attributes(session, cfg, alert["id"], attributes)
         except requests.RequestException as exc:
@@ -824,8 +1062,11 @@ def process_incident(
 ) -> None:
     incident_id = f"{env}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
 
+    endpoints = env_endpoints(env)
     budget_spent = get_daily_budget_spent(r)
     if budget_spent >= cfg.daily_budget:
+        if endpoints is not None:
+            notify_budget_spent_on_non_answers(session, r, cfg, env, endpoints[1], budget_spent)
         LOG.warning(
             "incident %s: daily budget exhausted (%d/%d), skipping %d alert(s)",
             incident_id,
@@ -850,7 +1091,6 @@ def process_incident(
                 )
         return
 
-    endpoints = env_endpoints(env)
     if endpoints is None:
         LOG.error("incident %s: no Holmes/Slack endpoints configured for env %s", incident_id, env)
         return
@@ -862,9 +1102,28 @@ def process_incident(
         analysis = call_holmes(
             session, holmes_url, prompt, cfg.holmes_timeout, env_holmes_api_key(env)
         )
-    except (requests.RequestException, KeyError, ValueError) as exc:
-        LOG.error("incident %s: holmes investigation failed: %s", incident_id, exc)
-        record_attempt_failure(session, cfg, members, incident_id)
+    except (HolmesNoAnswer, requests.RequestException, KeyError, ValueError) as exc:
+        if isinstance(exc, HolmesNoAnswer):
+            reason = exc.reason
+        else:
+            reason = holmes_failure_reason(exc, cfg.holmes_timeout)
+        if isinstance(exc, HolmesNoAnswer) or reason.startswith(_CONTEXT_EXCEEDED):
+            # Holmes ran the investigation to its end, so the LLM spend
+            # happened: charge it (see record_non_answer). Nothing is posted
+            # as an analysis, stored in recurrence memory or marked
+            # investigated.
+            budget_count = charge_daily_budget(r)
+            record_non_answer(r, reason)
+            LOG.error(
+                "incident %s: holmes run ended without an answer (budget %d/%d): %s",
+                incident_id,
+                budget_count,
+                cfg.daily_budget,
+                reason,
+            )
+        else:
+            LOG.error("incident %s: holmes investigation failed: %s", incident_id, exc)
+        record_attempt_failure(session, cfg, members, incident_id, reason, slack_webhook)
         return
 
     # Holmes produced an analysis, so the LLM spend happened: charge it now.
