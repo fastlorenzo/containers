@@ -5,12 +5,35 @@ Polls Alerta (the stateful alert hub) for open alerts, batches new alert
 investigation per incident, posts the RCA to Slack, and writes the result
 back into Alerta as an attribute + note on every member alert.
 
+Spend control, in the order an alert meets it (every limit is an environment
+setting; the start-up log line prints the effective values):
+
+  SETTLE_SECONDS (600)          An alert is investigated only once it has been
+                                open this long. One that clears earlier costs
+                                nothing. 0 disables.
+  RECURRENCE_WINDOW_SECONDS     The same alert on the same object, analysed
+    (604800 = 7 days)           successfully within this window, gets no new
+                                investigation: Slack and the Alerta note say it
+                                is repeat N and carry the stored analysis.
+                                0 disables.
+  COOLDOWN_SECONDS (3600)       Per (environment, event, resource) fingerprint.
+  DAILY_BUDGET (20)             Investigations per UTC day, charged on success.
+  MAX_ATTEMPTS (3)              Failed Holmes calls before an alert is marked
+                                `failed`.
+  RETRY_MARKED_AFTER (21600)    Age at which a `failed` / `skipped-budget` mark
+                                expires. 0 keeps marks forever.
+  MAX_ALERTS_PER_INCIDENT (5)   Alerts per investigation (0 = no cap).
+  MAX_CONTEXT_ALERTS (20)       Other open alerts listed in the prompt.
+  HOLMES_TIMEOUT (300)          Seconds per Holmes call.
+  POLL_INTERVAL (60)            Seconds between polls.
+
 Import-safe: no environment reads or side effects happen at import time.
 All configuration parsing happens inside main() / load_config().
 """
 
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -62,6 +85,22 @@ class Config:
     max_alerts_per_incident: int
     max_context_alerts: int
     retry_marked_after: int
+    recurrence_window_seconds: int
+    settle_seconds: int
+
+
+def _int_env(name: str, default: int) -> int:
+    """A non-negative integer setting; a bad value stops start-up with its name."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer, got {raw!r}") from None
+    if value < 0:
+        raise SystemExit(f"{name} must be >= 0, got {value}")
+    return value
 
 
 def load_config() -> Config:
@@ -85,12 +124,12 @@ def load_config() -> Config:
         ).rstrip("/"),
         alerta_api_key=alerta_api_key,
         redis_url=redis_url,
-        poll_interval=int(os.environ.get("POLL_INTERVAL", "60")),
-        daily_budget=int(os.environ.get("DAILY_BUDGET", "20")),
-        cooldown_seconds=int(os.environ.get("COOLDOWN_SECONDS", "3600")),
+        poll_interval=_int_env("POLL_INTERVAL", 60),
+        daily_budget=_int_env("DAILY_BUDGET", 20),
+        cooldown_seconds=_int_env("COOLDOWN_SECONDS", 3600),
         severities=severities,
-        holmes_timeout=int(os.environ.get("HOLMES_TIMEOUT", "300")),
-        max_attempts=int(os.environ.get("MAX_ATTEMPTS", "3")),
+        holmes_timeout=_int_env("HOLMES_TIMEOUT", 300),
+        max_attempts=_int_env("MAX_ATTEMPTS", 3),
         heartbeat_file=os.environ.get("HEARTBEAT_FILE", "/tmp/poller-heartbeat"),
         # An incident is one prompt and one investigation, so its size decides
         # how long Holmes runs. Batching stays useful (related alerts share a
@@ -98,14 +137,41 @@ def load_config() -> Config:
         # single enormous prompt whose later iterations crawl and eventually
         # blow HOLMES_TIMEOUT. Alerts beyond the cap keep their place in the
         # queue and are picked up by a following cycle.
-        max_alerts_per_incident=int(os.environ.get("MAX_ALERTS_PER_INCIDENT", "5")),
-        max_context_alerts=int(os.environ.get("MAX_CONTEXT_ALERTS", "20")),
+        max_alerts_per_incident=_int_env("MAX_ALERTS_PER_INCIDENT", 5),
+        max_context_alerts=_int_env("MAX_CONTEXT_ALERTS", 20),
         # How long a `failed` / `skipped-budget` mark suppresses an alert
         # before it becomes investigable again. Those marks record a transient
         # condition (Holmes down, gateway overloaded, budget spent for the
         # day), not a property of the alert, so they must not be permanent.
         # 0 disables expiry and restores the old sticky behaviour.
-        retry_marked_after=int(os.environ.get("RETRY_MARKED_AFTER", "21600")),
+        retry_marked_after=_int_env("RETRY_MARKED_AFTER", 21600),
+        # A problem that comes back is usually the one already analysed, so a
+        # repeat on the same object within this window reuses the stored RCA
+        # instead of paying for a new one. 0 disables.
+        recurrence_window_seconds=_int_env("RECURRENCE_WINDOW_SECONDS", 604800),
+        # Many alerts clear by themselves within minutes (rollouts, job
+        # retries, node reboots); only those still open after this long are
+        # worth an investigation. 0 disables.
+        settle_seconds=_int_env("SETTLE_SECONDS", 600),
+    )
+
+
+def describe_limits(cfg: Config) -> str:
+    """Every spend limit as NAME=value, for the start-up log line (no secrets)."""
+    return " ".join(
+        [
+            f"POLL_INTERVAL={cfg.poll_interval}",
+            f"SETTLE_SECONDS={cfg.settle_seconds}",
+            f"RECURRENCE_WINDOW_SECONDS={cfg.recurrence_window_seconds}",
+            f"COOLDOWN_SECONDS={cfg.cooldown_seconds}",
+            f"DAILY_BUDGET={cfg.daily_budget}",
+            f"MAX_ATTEMPTS={cfg.max_attempts}",
+            f"RETRY_MARKED_AFTER={cfg.retry_marked_after}",
+            f"MAX_ALERTS_PER_INCIDENT={cfg.max_alerts_per_incident}",
+            f"MAX_CONTEXT_ALERTS={cfg.max_context_alerts}",
+            f"HOLMES_TIMEOUT={cfg.holmes_timeout}",
+            f"SEVERITIES={','.join(sorted(cfg.severities))}",
+        ]
     )
 
 
@@ -276,6 +342,246 @@ def charge_daily_budget(r: "redis.Redis") -> int:
     if count == 1:
         r.expire(_budget_key(), 90000)
     return count
+
+
+# --------------------------------------------------------------------------
+# Recurrence identity: which object is failing
+# --------------------------------------------------------------------------
+#
+# Alerta's Prometheus webhook keys an alert on (environment, resource, event)
+# with resource = the `instance` label, and stores every other label as a
+# "name=value" tag, merging the tags of each duplicate into the same alert.
+# For kube-state-metrics alerts `instance` is the KSM scrape address
+# (10.42.x.y:8080): every failing Job / Pod / DaemonSet of an event shares one
+# Alerta alert, and a KSM restart moves them all to a new resource. So the
+# resource cannot say "the same problem again"; the object labels can.
+
+# Object labels, most specific owner first. The first kind present names the
+# failing thing; all of its values count (Alerta merges tags across
+# duplicates, so one alert may carry several objects of that kind).
+_OBJECT_KINDS = (
+    ("job_name", "job"),
+    ("cronjob", "cronjob"),
+    ("deployment", "deployment"),
+    ("statefulset", "statefulset"),
+    ("daemonset", "daemonset"),
+    ("persistentvolumeclaim", "persistentvolumeclaim"),
+    ("pod", "pod"),
+    ("node", "node"),
+    ("host", "host"),
+)
+_CLUSTER_SCOPED_KINDS = {"node", "host", "resource"}
+
+# Kubernetes generated-name alphabet (k8s.io/apimachinery rand.String and the
+# pod-template-hash encoding): no vowels, no 0/1/3.
+_K8S_RAND = "[bcdfghjklmnpqrstvwxz2456789]"
+_POD_RAND_SUFFIX = re.compile(rf"-{_K8S_RAND}{{5}}$")
+_POD_TEMPLATE_HASH = re.compile(rf"-{_K8S_RAND}{{6,10}}$")
+# CronJob-created Jobs are named <cronjob>-<scheduled time in minutes>.
+_CRON_SUFFIX = re.compile(r"-\d{6,}$")
+
+
+def _tag_values(alert: dict[str, Any]) -> dict[str, list[str]]:
+    values: dict[str, list[str]] = {}
+    for tag in alert.get("tags") or []:
+        if not isinstance(tag, str) or "=" not in tag:
+            continue
+        name, value = tag.split("=", 1)
+        if value and value not in values.setdefault(name, []):
+            values[name].append(value)
+    return values
+
+
+def _job_owner(job_name: str) -> tuple[str, str]:
+    stripped = _CRON_SUFFIX.sub("", job_name)
+    return ("cronjob", stripped) if stripped != job_name else ("job", job_name)
+
+
+def _pod_owner(pod: str) -> str:
+    """Pod name -> its stable owner part (Deployment / DaemonSet / Job / CronJob).
+
+    StatefulSet pods (<name>-<ordinal>) and bare pods keep their name.
+    """
+    without_rand = _POD_RAND_SUFFIX.sub("", pod)
+    if without_rand == pod:
+        return pod
+    without_hash = _POD_TEMPLATE_HASH.sub("", without_rand)
+    return _CRON_SUFFIX.sub("", without_hash)
+
+
+def alert_identity(alert: dict[str, Any]) -> list[str]:
+    """The failing objects of an alert, as stable "<namespace>/<kind>/<name>" keys.
+
+    Stable across exporter restarts: the exporter's address (`resource`) is
+    used only when the alert carries no object label at all, and generated
+    name suffixes (ReplicaSet hash, pod suffix, CronJob schedule) are dropped
+    so a recreated pod or the next run of a CronJob is the same object.
+
+    A `pod` label equal to the alert's own scrape service is the exporter pod
+    (kube-state-metrics, kured, ...), not the failing object, and is skipped.
+    """
+    tags = _tag_values(alert)
+    exporters = {s for s in alert.get("service") or [] if isinstance(s, str) and s}
+    namespaces = sorted(tags.get("namespace", [])) or ["-"]
+
+    objects: set[tuple[str, str]] = set()
+    for label, label_kind in _OBJECT_KINDS:
+        raw = tags.get(label, [])
+        if label == "pod":
+            raw = [p for p in raw if _pod_owner(p) not in exporters]
+        if not raw:
+            continue
+        if label == "job_name":
+            # Per name: one plain Job among CronJob runs must not rename the rest.
+            objects = {_job_owner(v) for v in raw}
+        elif label == "pod":
+            objects = {("pod", _pod_owner(p)) for p in raw}
+        else:
+            objects = {(label_kind, v) for v in raw}
+        break
+
+    if not objects:
+        resource = alert.get("resource", "") or ""
+        if resource and resource != "n/a":
+            objects = {("resource", resource)}
+        else:
+            # Nothing names an object: the alert itself (event + namespace)
+            # is the identity.
+            objects = {("alert", "-")}
+
+    # Alerta merges tags across duplicates, so with several namespaces the
+    # namespace <-> object pairing is lost: take every combination. That is
+    # deterministic, and a later episode with fewer objects is a subset of it.
+    keys = set()
+    for kind, name in objects:
+        for ns in ["-"] if kind in _CLUSTER_SCOPED_KINDS else namespaces:
+            keys.add(f"{ns}/{kind}/{name}")
+    return sorted(keys)
+
+
+# --------------------------------------------------------------------------
+# Recurrence memory (Redis)
+# --------------------------------------------------------------------------
+#
+# One hash per (environment, event, object): the last successful analysis and
+# how many episodes have hit it since. The key expires RECURRENCE_WINDOW_SECONDS
+# after that analysis (repeats do not extend it), so after the window the next
+# episode is investigated afresh. Only successful investigations are recorded:
+# a failed one leaves no memory and therefore never suppresses a retry.
+
+# Slack caps a message at ~4000 characters; storing more than this is waste.
+_STORED_ANALYSIS_CHARS = 3000
+
+
+def _recurrence_key(env: str, event: str, obj: str) -> str:
+    return f"holmes:recur:{env}:{event}:{obj}"
+
+
+def record_analysis(
+    r: "redis.Redis",
+    cfg: Config,
+    alert: dict[str, Any],
+    incident_id: str,
+    analysis: str,
+    analysed_at: str,
+) -> None:
+    if cfg.recurrence_window_seconds <= 0:
+        return
+    env, event = alert.get("environment", ""), alert.get("event", "")
+    record = {
+        "incidentId": incident_id,
+        "analysedAt": analysed_at,
+        "severity": alert.get("severity", ""),
+        "analysis": analysis[:_STORED_ANALYSIS_CHARS],
+        "count": 1,
+    }
+    for obj in alert_identity(alert):
+        key = _recurrence_key(env, event, obj)
+        r.delete(key)
+        r.hset(key, mapping=record)
+        r.expire(key, cfg.recurrence_window_seconds)
+
+
+@dataclass
+class Recurrence:
+    count: int
+    incident_id: str
+    analysed_at: str
+    analysis: str
+
+
+def find_recurrence(r: "redis.Redis", cfg: Config, alert: dict[str, Any]) -> list[str] | None:
+    """Return the recurrence keys if this alert repeats an analysed problem, else None.
+
+    A repeat needs a stored analysis for EVERY object of the alert (a new
+    failing object is a new problem) and a severity no higher than the stored
+    one (an escalation is worth a fresh look).
+    """
+    if cfg.recurrence_window_seconds <= 0:
+        return None
+    env, event = alert.get("environment", ""), alert.get("event", "")
+    keys = [_recurrence_key(env, event, obj) for obj in alert_identity(alert)]
+    current = severity_rank(alert.get("severity", ""))
+    for key in keys:
+        stored = r.hgetall(key)
+        if not stored or not stored.get("analysis"):
+            return None
+        if current > severity_rank(stored.get("severity", "")):
+            return None
+    return keys
+
+
+def count_recurrence(r: "redis.Redis", keys: list[str]) -> Recurrence:
+    """Count one more episode against each key; return the latest stored analysis."""
+    count, latest = 0, {}
+    for key in keys:
+        stored = r.hgetall(key)
+        if not stored:
+            # Expired since find_recurrence(): HINCRBY would recreate it
+            # without a TTL.
+            continue
+        count = max(count, int(r.hincrby(key, "count", 1)))
+        if stored.get("analysedAt", "") >= latest.get("analysedAt", ""):
+            latest = stored
+    return Recurrence(
+        count=count,
+        incident_id=latest.get("incidentId", ""),
+        analysed_at=latest.get("analysedAt", ""),
+        analysis=latest.get("analysis", ""),
+    )
+
+
+# --------------------------------------------------------------------------
+# Settle delay
+# --------------------------------------------------------------------------
+
+
+def open_since(alert: dict[str, Any]) -> datetime | None:
+    """When the current episode opened.
+
+    Alerta reuses one alert record across episodes, so createTime can be days
+    old for an alert that reopened a minute ago. updateTime moves on every
+    status change (and not on attribute writes), which makes it the start of
+    the current open period; createTime / receiveTime are the fallbacks.
+    """
+    stamps = [
+        _parse_iso(alert.get(field, "") or "")
+        for field in ("updateTime", "receiveTime", "createTime")
+    ]
+    stamps = [s for s in stamps if s is not None]
+    return max(stamps) if stamps else None
+
+
+def has_settled(alert: dict[str, Any], settle_seconds: int, now: datetime | None = None) -> bool:
+    if settle_seconds <= 0:
+        return True
+    since = open_since(alert)
+    if since is None:
+        # No readable timestamp: behave as before this setting existed rather
+        # than hold the alert back forever.
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (now - since).total_seconds() >= settle_seconds
 
 
 # --------------------------------------------------------------------------
@@ -450,6 +756,35 @@ def build_slack_message(incident_id: str, env: str, members: list[dict], analysi
     return f"{header}\n\n{body}\n\n{footer}"
 
 
+def _ordinal(n: int) -> str:
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _window_text(seconds: int) -> str:
+    if seconds == 604800:
+        return "this week"
+    if seconds % 86400 == 0:
+        return f"in {seconds // 86400} days"
+    return f"in {seconds // 3600}h"
+
+
+def build_repeat_text(alert: dict[str, Any], rec: Recurrence, window_seconds: int) -> str:
+    """Repeat notice for Slack and the Alerta note: no new investigation was run."""
+    identity = alert_identity(alert)
+    objects = ", ".join(identity[:5]) + (f" (+{len(identity) - 5} more)" if len(identity) > 5 else "")
+    header = (
+        f":repeat: *Repeat, no new RCA* — {alert.get('event', '')} on {objects}, "
+        f"env {alert.get('environment', '')}, severity {alert.get('severity', '')}: "
+        f"{_ordinal(rec.count)} time {_window_text(window_seconds)}. "
+        f"Last analysed {rec.analysed_at} (`{rec.incident_id}`)."
+    )
+    body = rec.analysis
+    if len(body) > 3000:
+        body = body[:3000] + "\n\n_(truncated)_"
+    return f"{header}\n\nPrevious analysis:\n{body}"
+
+
 # --------------------------------------------------------------------------
 # Incident processing
 # --------------------------------------------------------------------------
@@ -556,6 +891,9 @@ def process_incident(
                 alert["id"],
                 exc,
             )
+        # Remember the analysis per failing object, so the next episode of
+        # the same problem within RECURRENCE_WINDOW_SECONDS reuses it.
+        record_analysis(r, cfg, alert, incident_id, analysis, now_iso)
 
     slack_text = build_slack_message(incident_id, env, members, analysis, budget_count, cfg.daily_budget)
     try:
@@ -581,6 +919,57 @@ def process_incident(
     )
 
 
+def handle_repeat(
+    session: requests.Session,
+    r: "redis.Redis",
+    cfg: Config,
+    alert: dict[str, Any],
+    keys: list[str],
+) -> None:
+    """Report a repeat with the stored analysis. No Holmes call, no budget charge."""
+    env = alert.get("environment", "")
+    rec = count_recurrence(r, keys)
+    if not rec.analysis:
+        # Every key expired between lookup and use: a later cycle treats the
+        # alert as new. The cooldown claimed for it delays that, no more.
+        return
+    text = build_repeat_text(alert, rec, cfg.recurrence_window_seconds)
+    try:
+        put_alert_attributes(
+            session,
+            cfg,
+            alert["id"],
+            {
+                # Final, like "true": this episode is handled.
+                "holmesInvestigated": "repeat",
+                "holmesMarkedAt": _now_iso(),
+                "holmesRepeatCount": str(rec.count),
+                "holmesRepeatOf": rec.incident_id,
+                "incidentId": rec.incident_id,
+            },
+        )
+        put_alert_note(session, cfg, alert["id"], text)
+    except requests.RequestException as exc:
+        LOG.error("repeat: failed to write back to alert %s: %s", alert["id"], exc)
+
+    endpoints = env_endpoints(env)
+    if endpoints is not None:
+        try:
+            post_slack(session, endpoints[1], text)
+        except requests.RequestException as exc:
+            LOG.error("repeat: slack post failed for alert %s: %s", alert["id"], exc)
+
+    LOG.info(
+        "repeat %d of incident %s (last analysed %s): env=%s event=%s objects=%s, no investigation",
+        rec.count,
+        rec.incident_id,
+        rec.analysed_at,
+        env,
+        alert.get("event", ""),
+        ",".join(alert_identity(alert)),
+    )
+
+
 # --------------------------------------------------------------------------
 # Poll cycle + main loop
 # --------------------------------------------------------------------------
@@ -596,25 +985,46 @@ def run_cycle(session: requests.Session, r: "redis.Redis", cfg: Config, poll_cou
 
     eligible = [a for a in alerts if is_eligible(a, cfg)]
     LOG.info("poll %d: %d alert(s) eligible for investigation", poll_count, len(eligible))
-    if not eligible:
+    settled = [a for a in eligible if has_settled(a, cfg.settle_seconds)]
+    if len(settled) < len(eligible):
+        LOG.info(
+            "poll %d: %d alert(s) open for less than %ds, waiting to settle",
+            poll_count,
+            len(eligible) - len(settled),
+            cfg.settle_seconds,
+        )
+    if not settled:
         return
 
     by_env: dict[str, list[dict]] = {}
-    for alert in eligible:
+    for alert in settled:
         by_env.setdefault(alert.get("environment", ""), []).append(alert)
 
     for env, candidates in by_env.items():
+        fresh = []
+        for alert in candidates:
+            keys = find_recurrence(r, cfg, alert)
+            if keys is None:
+                fresh.append(alert)
+                continue
+            # The cooldown claim stops a repeat being announced every cycle
+            # if writing the "repeat" mark back to Alerta fails.
+            if acquire_cooldown(
+                r, env, alert.get("event", ""), alert.get("resource", ""), cfg.cooldown_seconds
+            ):
+                handle_repeat(session, r, cfg, alert, keys)
+
         ready = [
             a
-            for a in candidates
+            for a in fresh
             if not in_cooldown(r, env, a.get("event", ""), a.get("resource", ""))
         ]
-        if len(ready) < len(candidates):
+        if len(ready) < len(fresh):
             LOG.info(
                 "poll %d: env=%s %d alert(s) still in cooldown",
                 poll_count,
                 env,
-                len(candidates) - len(ready),
+                len(fresh) - len(ready),
             )
         if not ready:
             continue
@@ -682,17 +1092,7 @@ def main() -> None:
     session = requests.Session()
     r = redis.Redis.from_url(cfg.redis_url, decode_responses=True)
 
-    LOG.info(
-        "holmes-poller starting: poll_interval=%ds daily_budget=%d cooldown=%ds "
-        "max_alerts_per_incident=%d holmes_timeout=%ds retry_marked_after=%ds severities=%s",
-        cfg.poll_interval,
-        cfg.daily_budget,
-        cfg.cooldown_seconds,
-        cfg.max_alerts_per_incident,
-        cfg.holmes_timeout,
-        cfg.retry_marked_after,
-        ",".join(sorted(cfg.severities)),
-    )
+    LOG.info("holmes-poller starting: %s", describe_limits(cfg))
     LOG.info(
         "holmes api keys configured: %s",
         ",".join(configured_holmes_key_envs()) or "none",
