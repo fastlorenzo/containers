@@ -51,6 +51,12 @@ result is written to all of them. A new alert for an object that already has
 a handled open twin (Alerta re-keyed it) takes over the twin's mark without a
 Holmes call or a Slack post.
 
+Slack (0.6.0, see "Slack routing" below): analyses and repeat notices go to
+SLACK_CHANNEL_INCIDENTS, the "no answer" line and the budget notice to
+SLACK_CHANNEL_AUTOMATION, both through chat.postMessage with SLACK_BOT_TOKEN.
+Unset, or when that post fails, a message goes to the environment's
+SLACK_WEBHOOK_<ENV> as before.
+
 Import-safe: no environment reads or side effects happen at import time.
 All configuration parsing happens inside main() / load_config().
 """
@@ -222,13 +228,61 @@ def env_var_suffix(environment: str) -> str:
 
 
 def env_endpoints(environment: str) -> tuple[str, str] | None:
-    """Return (holmes_url, slack_webhook) for an Alerta environment, if both are configured."""
+    """Return (holmes_url, slack_webhook) for an Alerta environment, if it can be served.
+
+    It can when HOLMES_URL_<ENV> is set and its analyses have somewhere to go: the
+    environment's SLACK_WEBHOOK_<ENV>, or the bot-token channel for incidents (see
+    slack_channel). slack_webhook is "" when only the latter is configured.
+    """
     suffix = env_var_suffix(environment)
     holmes_url = os.environ.get(f"HOLMES_URL_{suffix}")
-    slack_webhook = os.environ.get(f"SLACK_WEBHOOK_{suffix}")
-    if holmes_url and slack_webhook:
+    slack_webhook = env_slack_webhook(environment) or ""
+    if holmes_url and (slack_webhook or slack_channel(SLACK_INCIDENTS)):
         return holmes_url, slack_webhook
     return None
+
+
+# --------------------------------------------------------------------------
+# Slack routing
+# --------------------------------------------------------------------------
+#
+# Every message has a purpose, and the purpose picks the channel:
+#
+#   SLACK_INCIDENTS   analyses (RCA) and repeat notices
+#   SLACK_AUTOMATION  the pipeline's own health: "no answer after N attempts"
+#                     and "budget spent on runs without an answer"
+#
+# With SLACK_BOT_TOKEN and SLACK_CHANNEL_<PURPOSE> set, the message goes to that
+# channel through chat.postMessage (one channel for every environment; the text
+# names the environment). Otherwise, or when that post fails, it goes to the
+# environment's incoming webhook SLACK_WEBHOOK_<ENV>, as before 0.6.0. So with
+# none of the new settings nothing changes, and a channel the bot cannot post to
+# costs a message in the old channel, not the message.
+
+SLACK_API_URL = "https://slack.com/api/chat.postMessage"
+SLACK_INCIDENTS = "INCIDENTS"
+SLACK_AUTOMATION = "AUTOMATION"
+SLACK_PURPOSES = (SLACK_INCIDENTS, SLACK_AUTOMATION)
+
+
+def env_slack_webhook(environment: str) -> str | None:
+    """The environment's incoming webhook (SLACK_WEBHOOK_<ENV>), or None."""
+    return os.environ.get(f"SLACK_WEBHOOK_{env_var_suffix(environment)}", "").strip() or None
+
+
+def slack_channel(purpose: str) -> str | None:
+    """The bot-token channel for a purpose, or None when bot delivery is not configured.
+
+    Needs both SLACK_BOT_TOKEN and SLACK_CHANNEL_<PURPOSE>.
+    """
+    if not os.environ.get("SLACK_BOT_TOKEN", "").strip():
+        return None
+    return os.environ.get(f"SLACK_CHANNEL_{purpose}", "").strip() or None
+
+
+def describe_slack_routing() -> str:
+    """'INCIDENTS=#incidents AUTOMATION=webhook' for the start-up log line (no secrets)."""
+    return " ".join(f"{p}={slack_channel(p) or 'webhook'}" for p in SLACK_PURPOSES)
 
 
 def env_holmes_api_key(environment: str) -> str | None:
@@ -449,9 +503,51 @@ def holmes_failure_reason(exc: Exception, holmes_timeout: int) -> str:
     return f"Holmes request failed ({type(exc).__name__})"
 
 
-def post_slack(session: requests.Session, webhook_url: str, text: str) -> None:
+def _post_webhook(session: requests.Session, webhook_url: str, text: str) -> None:
     resp = session.post(webhook_url, json={"text": text}, timeout=30)
     resp.raise_for_status()
+
+
+def _post_chat_message(session: requests.Session, channel: str, text: str) -> None:
+    """chat.postMessage with the bot token. Slack reports most errors as HTTP 200
+    with ok=false (channel_not_found, not_in_channel, ...): those raise too."""
+    token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+    resp = session.post(
+        SLACK_API_URL,
+        json={"channel": channel, "text": text},
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    try:
+        body = resp.json()
+    except ValueError:
+        raise requests.HTTPError("Slack chat.postMessage: reply was not JSON", response=resp) from None
+    if not isinstance(body, dict) or not body.get("ok"):
+        error = body.get("error", "unknown") if isinstance(body, dict) else "unknown"
+        raise requests.HTTPError(f"Slack chat.postMessage to {channel}: {error}", response=resp)
+
+
+def post_slack(session: requests.Session, env: str, purpose: str, text: str) -> None:
+    """Post `text` for an environment and purpose (see "Slack routing").
+
+    Raises requests.RequestException when no destination took the message.
+    """
+    channel = slack_channel(purpose)
+    webhook = env_slack_webhook(env)
+    if channel:
+        try:
+            _post_chat_message(session, channel, text)
+            return
+        except requests.RequestException as exc:
+            if not webhook:
+                raise
+            LOG.error(
+                "slack: post to %s failed, sending it to the %s webhook instead: %s", channel, env, exc
+            )
+    if not webhook:
+        raise requests.RequestException(f"no Slack destination for env {env} ({purpose})")
+    _post_webhook(session, webhook, text)
 
 
 # --------------------------------------------------------------------------
@@ -527,7 +623,6 @@ def notify_budget_spent_on_non_answers(
     r: "redis.Redis",
     cfg: Config,
     env: str,
-    slack_webhook: str,
     budget_spent: int,
 ) -> None:
     """Once per environment and UTC day: say that runs without an answer used the budget.
@@ -554,7 +649,7 @@ def notify_budget_spent_on_non_answers(
         f"are marked skipped-budget and retried after the UTC day rolls over."
     )
     try:
-        post_slack(session, slack_webhook, text)
+        post_slack(session, env, SLACK_AUTOMATION, text)
     except requests.RequestException as exc:
         LOG.error("env %s: slack post of the budget notice failed: %s", env, exc)
 
@@ -1346,11 +1441,12 @@ def record_attempt_failure(
     members: list[dict],
     incident_id: str,
     reason: str = "",
-    slack_webhook: str | None = None,
+    slack_env: str | None = None,
 ) -> None:
     """Count a failed attempt on every member; mark `failed` at MAX_ATTEMPTS.
 
-    When an alert runs out of attempts, Slack gets one short line with the
+    When an alert runs out of attempts and `slack_env` names the environment to
+    post for, Slack (purpose AUTOMATION) gets one short line with the
     reason, once per episode: the alert remembers the episode it was
     announced for (holmesFailureNotified), so the retry round that follows
     an expired mark does not announce the same episode again.
@@ -1374,12 +1470,13 @@ def record_attempt_failure(
                 to_announce.append(alert)
         updates.append((alert, attributes))
 
-    if to_announce and slack_webhook:
-        env = to_announce[0].get("environment", "")
+    if to_announce and slack_env:
+        env = to_announce[0].get("environment", "") or slack_env
         try:
             post_slack(
                 session,
-                slack_webhook,
+                slack_env,
+                SLACK_AUTOMATION,
                 build_gave_up_text(incident_id, env, to_announce, reason or "unknown", cfg),
             )
         except requests.RequestException as exc:
@@ -1417,7 +1514,7 @@ def process_incident(
     budget_spent = get_daily_budget_spent(r)
     if budget_spent >= cfg.daily_budget:
         if endpoints is not None:
-            notify_budget_spent_on_non_answers(session, r, cfg, env, endpoints[1], budget_spent)
+            notify_budget_spent_on_non_answers(session, r, cfg, env, budget_spent)
         LOG.warning(
             "incident %s: daily budget exhausted (%d/%d), skipping %d alert(s)",
             incident_id,
@@ -1445,7 +1542,7 @@ def process_incident(
     if endpoints is None:
         LOG.error("incident %s: no Holmes/Slack endpoints configured for env %s", incident_id, env)
         return
-    holmes_url, slack_webhook = endpoints
+    holmes_url = endpoints[0]
 
     prompt = build_prompt(env, incident_id, members, other_alerts)
 
@@ -1474,7 +1571,7 @@ def process_incident(
             )
         else:
             LOG.error("incident %s: holmes investigation failed: %s", incident_id, exc)
-        record_attempt_failure(session, cfg, members, incident_id, reason, slack_webhook)
+        record_attempt_failure(session, cfg, members, incident_id, reason, env)
         return
 
     # Holmes produced an analysis, so the LLM spend happened: charge it now.
@@ -1507,7 +1604,7 @@ def process_incident(
 
     slack_text = build_slack_message(incident_id, env, members, analysis, budget_count, cfg.daily_budget)
     try:
-        post_slack(session, slack_webhook, slack_text)
+        post_slack(session, env, SLACK_INCIDENTS, slack_text)
     except requests.RequestException as exc:
         # The investigation itself succeeded and the RCA is already stored on
         # the alerts, so this is a delivery failure only. Recording it as an
@@ -1576,7 +1673,7 @@ def handle_repeat(
     endpoints = env_endpoints(env)
     if announce and endpoints is not None:
         try:
-            post_slack(session, endpoints[1], text)
+            post_slack(session, env, SLACK_INCIDENTS, text)
         except requests.RequestException as exc:
             LOG.error("repeat: slack post failed for %d alert(s): %s", len(members), exc)
 
@@ -1791,6 +1888,7 @@ def main() -> None:
         "holmes api keys configured: %s",
         ",".join(configured_holmes_key_envs()) or "none",
     )
+    LOG.info("slack routing: %s", describe_slack_routing())
 
     poll_count = 0
     while not _shutdown:
