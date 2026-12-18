@@ -29,3 +29,33 @@ RUN npm install -g --prefix /usr/local --no-audit --no-fund --ignore-scripts \
     claude --version && \
     npm cache clean --force && \
     rm -rf /root/.npm /root/.claude /root/.claude.json /tmp/*
+
+# WhatsApp bridge (Baileys, scripts/whatsapp-bridge): its dependencies are
+# baked here, so the pod never runs npm. Upstream leaves node_modules out of
+# the image, and the gateway, `hermes whatsapp` and dashboard pairing would
+# each run `npm install` on first use, which the pod's egress does not allow.
+#
+# - `npm ci` installs exactly upstream's package-lock.json (versions and
+#   integrity hashes; Baileys 7.0.0-rc13 in v1.0.7), so every Hermes bump
+#   brings its own pinned set. --ignore-scripts matches npm 12's default; the
+#   two skipped scripts are Baileys' Node >= 20 check (run explicitly below)
+#   and a protobufjs CLI notice.
+# - .hermes-pkg-hash is the gateway's "installed" stamp: the first 16 hex of
+#   sha256(package.json) (adapter _ensure_bridge_deps). The CLI compares
+#   node_modules/.package-lock.json with the lockfile; the dashboard only
+#   checks that node_modules exists.
+# - The directory itself (not its files) belongs to hermes. Hermes uses the
+#   bridge in place only when the user can write there (it creates its
+#   install lock next to package.json). Otherwise it copies it once to
+#   $HERMES_HOME/scripts/whatsapp-bridge and never refreshes that copy's
+#   node_modules, so the next Baileys bump would npm install again. The
+#   runtime user gains nothing it does not already have: the bridge runs as
+#   hermes, and the container layer resets on restart.
+WORKDIR /opt/hermes/scripts/whatsapp-bridge
+RUN npm ci --no-audit --no-fund --ignore-scripts && \
+    node node_modules/@whiskeysockets/baileys/engine-requirements.js && \
+    printf '%.16s\n' "$(sha256sum package.json)" > node_modules/.hermes-pkg-hash && \
+    chown hermes:hermes . && \
+    npm cache clean --force && \
+    rm -rf /root/.npm /tmp/*
+WORKDIR /opt/hermes
