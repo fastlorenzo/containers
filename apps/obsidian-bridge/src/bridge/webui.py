@@ -191,14 +191,33 @@ class WebUIClient:
                 return files
             page += 1
 
-    async def remove_file_from_collection(self, kid: str, file_id: str) -> None:
-        """Detach a file from a collection, tolerating an already-absent file."""
+    async def remove_file_from_collection(self, kid: str, file_id: str) -> bool:
+        """Detach a file from a collection and delete it; False if the remove failed.
+
+        Open WebUI's remove deletes the file itself too (`delete_file`, default
+        true; passed explicitly so a changed default cannot leave orphans), so
+        a successful remove needs no follow-up DELETE: that one would only 404.
+        """
         try:
             await self._request(
-                "POST", f"/api/v1/knowledge/{kid}/file/remove", json={"file_id": file_id}
+                "POST",
+                f"/api/v1/knowledge/{kid}/file/remove",
+                params={"delete_file": "true"},
+                json={"file_id": file_id},
             )
         except WebUIError as exc:
             LOG.warning("remove %s from %s: %s", file_id, kid, exc)
+            return False
+        return True
+
+    async def retire_file(self, kid: str, file_id: str) -> None:
+        """Take a file out of a collection and the file store, one request when possible.
+
+        The DELETE runs only when the remove failed (e.g. the file was already
+        detached), so a file the collection no longer holds is still dropped.
+        """
+        if not await self.remove_file_from_collection(kid, file_id):
+            await self.delete_file(file_id)
 
     async def delete_file(self, file_id: str) -> None:
         try:
