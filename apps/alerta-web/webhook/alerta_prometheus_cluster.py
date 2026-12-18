@@ -1,3 +1,4 @@
+import os
 from copy import deepcopy
 from typing import Any, Dict, List
 
@@ -5,6 +6,18 @@ from alerta.exceptions import ApiError
 from alerta.models.alert import Alert
 from alerta.webhooks import WebhookBase
 from alerta.webhooks.prometheus import parse_prometheus
+
+from alerta_object_resource import name_object_in_resource
+
+
+def resource_from_object_enabled() -> bool:
+    """RESOURCE_FROM_OBJECT=true: `resource` names the failing object.
+
+    Off by default: switching it changes the Alerta key of every open alert
+    that names an object, so the cut-over is a deliberate deployment change
+    (and holmes-poller >= 0.5.0 must already run to absorb the twins).
+    """
+    return os.environ.get("RESOURCE_FROM_OBJECT", "").strip().lower() in ("1", "true", "yes")
 
 
 # Alerta's default alarm model hard-rejects severities outside its fixed
@@ -48,6 +61,7 @@ class PrometheusClusterWebhook(WebhookBase):
             )
 
         external_url = payload.get("externalURL")
+        from_object = resource_from_object_enabled()
         parsed_alerts: List[Alert] = []
 
         for source_alert in source_alerts:
@@ -82,6 +96,11 @@ class PrometheusClusterWebhook(WebhookBase):
                     severity if severity in VALID_SEVERITIES
                     else "indeterminate",
                 )
+
+            # A resolve carries the same labels as its firing notification,
+            # so it maps to the same object and closes the right alert.
+            if from_object:
+                name_object_in_resource(labels)
 
             parsed_alerts.append(
                 parse_prometheus(transformed_alert, external_url)
