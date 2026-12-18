@@ -6,6 +6,7 @@ Needs only requests, redis and pytest; no network, Redis or Holmes.
 
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -128,6 +129,24 @@ class FakeRedis:
         value = int(self.store[key].get(field, 0)) + amount
         self.store[key][field] = str(value)
         return value
+
+    def scan_iter(self, match=None, count=None):
+        # The subset of Redis glob syntax the poller builds: `\x` is a
+        # literal x, an unescaped `*` matches anything.
+        regex = None
+        if match is not None:
+            parts, i = [], 0
+            while i < len(match):
+                if match[i] == "\\" and i + 1 < len(match):
+                    parts.append(re.escape(match[i + 1]))
+                    i += 2
+                    continue
+                parts.append(".*" if match[i] == "*" else re.escape(match[i]))
+                i += 1
+            regex = re.compile("^" + "".join(parts) + "$", re.S)
+        for key in list(self.store):
+            if self._live(key) and (regex is None or regex.match(key)):
+                yield key
 
 
 @pytest.fixture
@@ -828,3 +847,345 @@ def test_budget_spent_on_analyses_posts_no_notice(k8s_infra_env, cfg):
     skipped = FakeSession()
     poller.process_incident(skipped, r, cfg, "k8s-infra", [dict(ALERT, id="a2")], [])
     assert _slack_posts(skipped) == []
+
+
+
+# --- one problem, one investigation (0.5.0) ----------------------------------------
+
+def _ago(seconds):
+    return _iso(datetime.now(timezone.utc) - timedelta(seconds=seconds))
+
+
+@pytest.fixture
+def k8s_home_env(monkeypatch):
+    monkeypatch.setenv("HOLMES_URL_K8S_HOME", "http://holmes-home")
+    monkeypatch.setenv("SLACK_WEBHOOK_K8S_HOME", "http://slack/hook")
+    monkeypatch.delenv("HOLMES_API_KEY_K8S_HOME", raising=False)
+    return monkeypatch
+
+
+def kured_stuck(alert_id, node, resource, kured_pod, mark=None, marked_at=None):
+    """Shape of the 2026-12-17 KuredRebootStuck alerts: one Alerta alert per kured pod."""
+    attributes = {}
+    if mark:
+        attributes = {"holmesInvestigated": mark, "holmesMarkedAt": marked_at, "holmesAttempts": "3"}
+    return {
+        "id": alert_id,
+        "environment": "k8s-home",
+        "event": "KuredRebootStuck",
+        "resource": resource,
+        "severity": "warning",
+        "service": ["kured"],
+        "tags": [f"pod={kured_pod}", "namespace=kube-system", f"node={node}", "container=kured"],
+        "attributes": attributes,
+        "text": f"kured on {node} has been unable to reboot for 1h",
+        "createTime": OLD,
+        "receiveTime": OLD,
+        "updateTime": OLD,
+    }
+
+
+def _replay_2026_12_17():
+    return [
+        kured_stuck("k1", "k8s-master-05", "10.42.4.28:8080", "kured-b8k6h"),
+        # Retried from a `failed` mark at different times: in 0.4.1 these two
+        # became a second incident 18 minutes after the first.
+        kured_stuck("k2", "k8s-master-02", "10.42.1.39:8080", "kured-x7q2m", "failed", _ago(2 * 3600)),
+        kured_stuck("k3", "k8s-master-03", "10.42.3.40:8080", "kured-z9w4c", "failed", _ago(5 * 3600)),
+    ]
+
+
+def _apply_puts(session, alerts):
+    """Write the attribute PUTs a session made back onto the alerts (Alerta's side)."""
+    by_id = {a["id"]: a for a in alerts}
+    for put in session.puts:
+        if "attributes" in put["json"]:
+            alert_id = put["url"].rsplit("/", 2)[-2]
+            by_id[alert_id]["attributes"] = {**(by_id[alert_id].get("attributes") or {}), **put["json"]["attributes"]}
+
+
+def test_kured_on_three_nodes_is_one_investigation_replay_2026_12_17(k8s_home_env, cfg):
+    cfg.severities = {"critical", "warning"}
+    r = FakeRedis()
+    alerts = _replay_2026_12_17()
+    session = FakeSession(alerts=alerts, analysis="kured is blocked by the openbao PDB")
+    _cycle(session, r, cfg)
+
+    (chat,) = _chat_posts(session)
+    assert poller.get_daily_budget_spent(r) == 1
+    prompt = chat["json"]["ask"]
+    assert "1 problem(s) (3 alerts)" in prompt
+    for node in ("k8s-master-02", "k8s-master-03", "k8s-master-05"):
+        assert f"node/{node}" in prompt
+    attrs = {p["url"].rsplit("/", 2)[-2]: p["json"]["attributes"] for p in session.puts if "attributes" in p["json"]}
+    assert {a["holmesInvestigated"] for a in attrs.values()} == {"true"}
+    assert set(attrs) == {"k1", "k2", "k3"}
+    assert len({a["incidentId"] for a in attrs.values()}) == 1
+    assert len(_notes(session)) == 3
+    (rca,) = _rca_posts(session)
+    assert "KuredRebootStuck on 3 objects" in rca["json"]["text"]
+
+    # The next cycle, once the old `failed` marks of k2/k3 have expired (in
+    # 0.4.1 this is when they became the second incident): nothing runs.
+    _apply_puts(session, alerts)
+    for alert in alerts:
+        if alert["attributes"].get("holmesMarkedAt"):
+            alert["attributes"]["holmesMarkedAt"] = _ago(cfg.retry_marked_after + 60)
+    r.advance(cfg.cooldown_seconds + 1)
+    later = FakeSession(alerts=alerts)
+    _cycle(later, r, cfg)
+    assert len(_chat_posts(session)) + len(_chat_posts(later)) == 1
+    assert _slack_posts(later) == []
+    assert poller.get_daily_budget_spent(r) == 1
+
+
+def test_group_with_only_marked_members_waits_then_runs_once(k8s_home_env, cfg):
+    cfg.severities = {"warning"}
+    r = FakeRedis()
+    alerts = [
+        kured_stuck("k1", "k8s-master-05", "10.42.4.28:8080", "kured-b8k6h", "skipped-budget", _ago(3600)),
+        kured_stuck("k2", "k8s-master-02", "10.42.1.39:8080", "kured-x7q2m", "failed", _ago(2 * 3600)),
+    ]
+    waiting = FakeSession(alerts=alerts)
+    _cycle(waiting, r, cfg)
+    assert _chat_posts(waiting) == []
+    # The older mark expires: that alert leads, the other one rides along.
+    alerts[1]["attributes"]["holmesMarkedAt"] = _ago(cfg.retry_marked_after + 60)
+    run = FakeSession(alerts=alerts)
+    _cycle(run, r, cfg)
+    assert len(_chat_posts(run)) == 1
+    assert {p["json"]["attributes"]["holmesInvestigated"] for p in run.puts if "holmesInvestigated" in p["json"].get("attributes", {}) and p["json"]["attributes"]["holmesInvestigated"]} == {"true"}
+    assert poller.get_daily_budget_spent(r) == 1
+
+
+def test_fourth_node_next_day_is_a_repeat(k8s_home_env, cfg):
+    cfg.severities = {"warning"}
+    r = FakeRedis()
+    _cycle(FakeSession(alerts=_replay_2026_12_17(), analysis="kured is blocked by the openbao PDB"), r, cfg)
+    r.advance(86400)
+    fourth = FakeSession(alerts=[kured_stuck("k4", "k8s-master-01", "10.42.0.17:8080", "kured-p4r8t")])
+    _cycle(fourth, r, cfg)
+    assert _chat_posts(fourth) == []
+    (slack,) = _slack_posts(fourth)
+    assert ":repeat:" in slack["json"]["text"] and "kured is blocked by the openbao PDB" in slack["json"]["text"]
+    assert _attrs(fourth)[0]["holmesInvestigated"] == "repeat"
+    assert poller.get_daily_budget_spent(r) == 1
+
+
+def test_fourth_node_matches_recurrence_memory_written_by_0_4_1(k8s_home_env, cfg):
+    cfg.severities = {"warning"}
+    r = FakeRedis()
+    # Exactly what 0.4.1's record_analysis left behind for one node.
+    r.hset("holmes:recur:k8s-home:KuredRebootStuck:-/node/k8s-master-05", mapping={
+        "incidentId": "k8s-home-20261217T012137Z", "analysedAt": "2026-12-17T01:30:00Z",
+        "severity": "warning", "analysis": "kured is blocked by the openbao PDB", "count": 1,
+    })
+    r.expire("holmes:recur:k8s-home:KuredRebootStuck:-/node/k8s-master-05", 604800)
+    s = FakeSession(alerts=[kured_stuck("k4", "k8s-master-01", "10.42.0.17:8080", "kured-p4r8t")])
+    _cycle(s, r, cfg)
+    assert _chat_posts(s) == []
+    assert "k8s-home-20261217T012137Z" in _slack_posts(s)[0]["json"]["text"]
+
+
+def ksm_alert(alert_id, event, ns, label, value, resource="10.42.1.182:8080", severity="critical", attributes=None, env="k8s-infra"):
+    return {
+        "id": alert_id, "environment": env, "event": event, "resource": resource, "severity": severity,
+        "service": ["kps-kube-state-metrics"],
+        "tags": ["pod=kps-kube-state-metrics-ffc89f956-zg6v8", "container=kube-state-metrics", f"namespace={ns}", f"{label}={value}"],
+        "attributes": dict(attributes or {}), "createTime": OLD, "receiveTime": OLD, "updateTime": OLD,
+    }
+
+
+def test_two_failing_cronjobs_are_two_problems(k8s_infra_env, cfg):
+    fleet = ksm_alert("c1", "KubeJobFailed", "elastic", "job_name", "risk-inventory-fleet-29959875", resource="elastic/job/risk-inventory-fleet-29959875")
+    external = ksm_alert("c2", "KubeJobFailed", "elastic", "job_name", "risk-inventory-external-29959875", resource="elastic/job/risk-inventory-external-29959875")
+    assert len(poller.group_alerts([fleet, external])) == 2
+
+    # One fails first and is investigated; the other fails an hour later
+    # while the first is still open: it gets its own investigation, it is
+    # neither folded into the first nor reported as a repeat of it.
+    r = FakeRedis()
+    first = FakeSession(alerts=[fleet])
+    _cycle(first, r, cfg)
+    _apply_puts(first, [fleet])
+    r.advance(3600)
+    second = FakeSession(alerts=[fleet, external])
+    _cycle(second, r, cfg)
+    (chat,) = _chat_posts(second)
+    assert "elastic/cronjob/risk-inventory-external" in chat["json"]["ask"]
+    assert "risk-inventory-fleet" not in chat["json"]["ask"].split("For context")[0]
+    assert poller.get_daily_budget_spent(r) == 2
+    assert all(":repeat:" not in p["json"]["text"] for p in _slack_posts(second))
+
+
+def test_two_cronjobs_failing_together_are_two_problems_in_one_batched_call(k8s_infra_env, cfg):
+    fleet = ksm_alert("c1", "KubeJobFailed", "elastic", "job_name", "risk-inventory-fleet-29959875", resource="elastic/job/risk-inventory-fleet-29959875")
+    external = ksm_alert("c2", "KubeJobFailed", "elastic", "job_name", "risk-inventory-external-29959875", resource="elastic/job/risk-inventory-external-29959875")
+    s = FakeSession(alerts=[fleet, external])
+    _cycle(s, FakeRedis(), cfg)
+    (chat,) = _chat_posts(s)  # per-environment batching, unchanged since 0.2
+    assert "2 problem(s) (2 alerts)" in chat["json"]["ask"]
+    assert "Problem 1:" in chat["json"]["ask"] and "Problem 2:" in chat["json"]["ask"]
+
+
+def test_location_memory_never_hides_a_different_workload(k8s_infra_env, cfg):
+    r = FakeRedis()
+    collector = ksm_alert("p1", "KubePodCrashLooping", "elastic", "pod", "risk-inventory-collector-6b4c7d955c-mnb65")
+    _cycle(FakeSession(alerts=[collector]), r, cfg)
+    r.advance(cfg.cooldown_seconds + 1)
+    other = ksm_alert("p2", "KubePodCrashLooping", "elastic", "pod", "risk-inventory-api-5d8f9c7b6d-k2x4p", resource="elastic/pod/risk-inventory-api-5d8f9c7b6d-k2x4p")
+    s = FakeSession(alerts=[other])
+    _cycle(s, r, cfg)
+    assert len(_chat_posts(s)) == 1
+
+
+def mimir_memory(alert_id, ordinal, node_ip, node, attributes=None):
+    return {
+        "id": alert_id, "environment": "k8s-infra", "event": "MimirAllocatingTooMuchMemory",
+        "resource": f"{node_ip}:10250", "severity": "critical", "service": ["kps-kubelet"],
+        "tags": ["namespace=monitoring", "container=ingester", f"pod=mimir-ingester-{ordinal}", f"node={node}"],
+        "attributes": dict(attributes or {}), "createTime": OLD, "receiveTime": OLD, "updateTime": OLD,
+    }
+
+
+def test_statefulset_replicas_are_one_problem_other_statefulsets_are_not(k8s_infra_env, cfg):
+    r = FakeRedis()
+    s = FakeSession(alerts=[mimir_memory("m0", 0, "172.16.9.124", "k8s-worker-04"), mimir_memory("m1", 1, "172.16.9.125", "k8s-worker-05")])
+    _cycle(s, r, cfg)
+    (chat,) = _chat_posts(s)
+    assert "1 problem(s) (2 alerts)" in chat["json"]["ask"]
+    # ingester-2 tomorrow is a repeat; a store-gateway replica is not.
+    r.advance(86400)
+    s2 = FakeSession(alerts=[mimir_memory("m2", 2, "172.16.9.126", "k8s-worker-06")])
+    _cycle(s2, r, cfg)
+    assert _chat_posts(s2) == []
+    gateway = mimir_memory("g0", 0, "172.16.9.124", "k8s-worker-04")
+    gateway["tags"][2] = "pod=mimir-store-gateway-0"
+    s3 = FakeSession(alerts=[gateway])
+    _cycle(s3, r, cfg)
+    assert len(_chat_posts(s3)) == 1
+
+
+def test_incident_cap_counts_problems_and_never_splits_one(k8s_home_env, cfg):
+    cfg.severities = {"warning"}
+    cfg.max_alerts_per_incident = 1
+    nodes = [kured_stuck(f"k{i}", f"k8s-node-{i:02d}", f"10.42.{i}.9:8080", f"kured-a{i}b{i}c") for i in range(6)]
+    other = ksm_alert("j1", "KubeJobFailed", "elastic", "job_name", "risk-inventory-fleet-29959875", severity="warning", env="k8s-home")
+    s = FakeSession(alerts=nodes + [other])
+    _cycle(s, FakeRedis(), cfg)
+    (chat,) = _chat_posts(s)
+    ask = chat["json"]["ask"]
+    assert ("1 problem(s) (6 alerts)" in ask) != ("1 problem(s) (1 alerts)" in ask)
+
+
+def test_stale_alert_is_not_investigated(k8s_infra_env, cfg):
+    stale = ksm_job_failed("j1")
+    stale["lastReceiveTime"] = _ago(cfg.stale_after_seconds + 60)
+    s = FakeSession(alerts=[stale])
+    _cycle(s, FakeRedis(), cfg)
+    assert _chat_posts(s) == []
+    fresh = ksm_job_failed("j2")
+    fresh["lastReceiveTime"] = _ago(6 * 3600)  # inside one repeat_interval
+    s = FakeSession(alerts=[fresh])
+    _cycle(s, FakeRedis(), cfg)
+    assert len(_chat_posts(s)) == 1
+
+
+def test_stale_after_zero_disables_and_is_a_setting(base_env):
+    base_env.setenv("STALE_AFTER_SECONDS", "0")
+    c = poller.load_config()
+    assert c.stale_after_seconds == 0
+    assert "STALE_AFTER_SECONDS=0" in poller.describe_limits(c)
+    assert not poller.is_stale({"lastReceiveTime": "2020-01-01T00:00:00Z"}, 0)
+
+
+# --- cut-over: Alerta `resource` becomes the failing object -------------------------
+#
+# After the alerta-web webhook names the object in `resource`, every open
+# alert that had a scrape address there gets a twin (new Alerta key) the next
+# time Alertmanager sends it; the old one stays open until Alerta's timeout.
+
+
+def _twin(old, alert_id, resource, tags=None):
+    twin = {k: v for k, v in old.items() if k != "attributes"}
+    twin.update(id=alert_id, resource=resource, attributes={})
+    twin["tags"] = list(tags if tags is not None else old["tags"]) + [f"instance={old['resource']}"]
+    twin["createTime"] = twin["receiveTime"] = twin["updateTime"] = _ago(60)
+    return twin
+
+
+def test_cutover_twin_of_an_investigated_alert_takes_its_mark_silently(k8s_infra_env, cfg):
+    old = ksm_alert("o1", "KubeDeploymentReplicasMismatch", "elastic", "deployment", "risk-inventory-collector",
+                    attributes={"holmesInvestigated": "true", "incidentId": "k8s-infra-20261218T040000Z"})
+    new = _twin(old, "n1", "elastic/deployment/risk-inventory-collector")
+    r = FakeRedis()
+    s = FakeSession(alerts=[old, new])
+    _cycle(s, r, cfg)
+    assert _chat_posts(s) == [] and _slack_posts(s) == []
+    (attrs,) = _attrs(s)
+    assert attrs["holmesInvestigated"] == "true"
+    assert attrs["incidentId"] == "k8s-infra-20261218T040000Z"
+    assert attrs["holmesCarriedFrom"] == "o1"
+    assert "Took over its mark" in _notes(s)[0]["json"]["text"]
+    assert poller.get_daily_budget_spent(r) == 0
+
+
+def test_cutover_merged_old_alert_covers_every_per_pod_twin(k8s_infra_env, cfg):
+    # The old KSM alert merged the pods of a DaemonSet and a Deployment.
+    old = ksm_alert("o1", "KubePodCrashLooping", "elastic", "pod", "risk-inventory-node-packages-f5dng",
+                    attributes={"holmesInvestigated": "true", "incidentId": "k8s-infra-20261218T043200Z"})
+    old["tags"] += ["pod=risk-inventory-node-packages-5chwj", "pod=risk-inventory-collector-6b4c7d955c-mnb65"]
+    twins = [
+        _twin(old, f"n{i}", f"elastic/pod/{pod}", ["namespace=elastic", f"pod={pod}", "container=risk-inventory"])
+        for i, pod in enumerate(["risk-inventory-node-packages-f5dng", "risk-inventory-node-packages-5chwj", "risk-inventory-collector-6b4c7d955c-mnb65"])
+    ]
+    s = FakeSession(alerts=[old] + twins)
+    _cycle(s, FakeRedis(), cfg)
+    assert _chat_posts(s) == [] and _slack_posts(s) == []
+    assert [a["holmesInvestigated"] for a in _attrs(s)] == ["true"] * 3
+
+
+def test_cutover_twin_of_a_skipped_alert_waits_for_the_same_expiry_then_one_run(k8s_infra_env, cfg):
+    marked = _ago(3600)
+    old = mimir_memory("o1", 1, "172.16.9.125", "k8s-worker-05", {"holmesInvestigated": "skipped-budget", "holmesMarkedAt": marked})
+    new = _twin(old, "n1", "monitoring/pod/mimir-ingester-1")
+    r = FakeRedis()
+    s = FakeSession(alerts=[old, new])
+    _cycle(s, r, cfg)
+    assert _chat_posts(s) == []
+    (attrs,) = _attrs(s)
+    assert attrs["holmesInvestigated"] == "skipped-budget" and attrs["holmesMarkedAt"] == marked
+
+    # Both marks expire together: one investigation for both.
+    _apply_puts(s, [old, new])
+    expired = _ago(cfg.retry_marked_after + 60)
+    for a in (old, new):
+        a["attributes"]["holmesMarkedAt"] = expired
+        a["createTime"] = a["receiveTime"] = a["updateTime"] = OLD
+    run = FakeSession(alerts=[old, new])
+    _cycle(run, r, cfg)
+    assert len(_chat_posts(run)) == 1
+    assert poller.get_daily_budget_spent(r) == 1
+
+
+def test_cutover_twin_with_higher_severity_is_not_silenced(k8s_infra_env, cfg):
+    cfg.severities = {"critical", "warning"}
+    old = ksm_alert("o1", "KubeDeploymentReplicasMismatch", "elastic", "deployment", "risk-inventory-collector",
+                    severity="warning", attributes={"holmesInvestigated": "true", "incidentId": "x"})
+    new = _twin(old, "n1", "elastic/deployment/risk-inventory-collector")
+    new["severity"] = "critical"
+    new["createTime"] = new["receiveTime"] = new["updateTime"] = OLD
+    s = FakeSession(alerts=[old, new])
+    _cycle(s, FakeRedis(), cfg)
+    assert len(_chat_posts(s)) == 1
+
+
+def test_cutover_old_alert_left_open_goes_stale_instead_of_being_investigated(k8s_infra_env, cfg):
+    # The twin resolved and closed; the old key never receives the resolve
+    # and its transient mark expires before Alerta's 24h timeout.
+    old = ksm_alert("o1", "KubeDeploymentReplicasMismatch", "elastic", "deployment", "risk-inventory-collector",
+                    attributes={"holmesInvestigated": "skipped-budget", "holmesMarkedAt": _ago(cfg.retry_marked_after + 60)})
+    old["lastReceiveTime"] = _ago(8 * 3600)
+    s = FakeSession(alerts=[old])
+    _cycle(s, FakeRedis(), cfg)
+    assert _chat_posts(s) == []
