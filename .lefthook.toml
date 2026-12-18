@@ -1,5 +1,5 @@
-# Inlined from home-operations/.github//lefthook.common.toml, minus the rust and
-# just formatters (no such files here). Keeping it local avoids running
+# Inlined from home-operations/.github//lefthook.common.toml, minus the rust
+# formatter (no such files here). Keeping it local avoids running
 # unpinned pre-commit hooks fetched from a third-party repo on every commit.
 [pre-commit]
 parallel = true
@@ -8,6 +8,11 @@ skip = ["merge", "rebase"]
 [pre-commit.commands.format-go]
 glob = ["*.go"]
 run = "mise exec -- gofmt -s -w {staged_files}"
+stage_fixed = true
+
+[pre-commit.commands.format-just]
+glob = ["justfile", ".justfile", "*.just"]
+run = "for f in {staged_files}; do mise exec -- just --unstable --fmt --justfile \"$f\"; done"
 stage_fixed = true
 
 [pre-commit.commands.format-mise]
