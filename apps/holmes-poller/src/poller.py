@@ -36,6 +36,10 @@ setting; the start-up log line prints the effective values):
                                 repeats firing alerts every repeat_interval,
                                 6h): it never starts or joins an
                                 investigation. 0 disables.
+  REPEAT_NOTICE_SECONDS (86400) A repeat of the same problem is announced in
+                                Slack at most once per this period; further
+                                repeats are recorded in Alerta only (mark,
+                                count, note). 0 announces every repeat.
 
 One problem, one investigation: open alerts with the same event in the same
 environment whose failing objects share a cause key (cause_key()) form one
@@ -108,6 +112,7 @@ class Config:
     recurrence_window_seconds: int
     settle_seconds: int
     stale_after_seconds: int = 25200
+    repeat_notice_seconds: int = 86400
 
 
 def _int_env(name: str, default: int) -> int:
@@ -182,6 +187,11 @@ def load_config() -> Config:
         # Alerta's own timeout. Investigating it would analyse a ghost.
         # 0 disables.
         stale_after_seconds=_int_env("STALE_AFTER_SECONDS", 25200),
+        # A problem that keeps coming back (a CronJob failing every run, each
+        # run its own Alerta alert once `resource` names the Job) would post
+        # a repeat notice per episode. One per problem per period is enough;
+        # the rest are recorded in Alerta. 0 announces every repeat.
+        repeat_notice_seconds=_int_env("REPEAT_NOTICE_SECONDS", 86400),
     )
 
 
@@ -192,6 +202,7 @@ def describe_limits(cfg: Config) -> str:
             f"POLL_INTERVAL={cfg.poll_interval}",
             f"SETTLE_SECONDS={cfg.settle_seconds}",
             f"STALE_AFTER_SECONDS={cfg.stale_after_seconds}",
+            f"REPEAT_NOTICE_SECONDS={cfg.repeat_notice_seconds}",
             f"RECURRENCE_WINDOW_SECONDS={cfg.recurrence_window_seconds}",
             f"COOLDOWN_SECONDS={cfg.cooldown_seconds}",
             f"DAILY_BUDGET={cfg.daily_budget}",
@@ -1526,11 +1537,13 @@ def handle_repeat(
     cfg: Config,
     alerts: dict[str, Any] | list[dict[str, Any]],
     keys: list[str],
+    announce: bool = True,
 ) -> None:
     """Report a repeat with the stored analysis. No Holmes call, no budget charge.
 
-    `alerts` is one alert or a cause group: one Slack post for the group,
-    the repeat mark and note on every member.
+    `alerts` is one alert or a cause group: one Slack post for the group
+    (none when `announce` is False, see REPEAT_NOTICE_SECONDS), the repeat
+    mark and note on every member.
     """
     members = [alerts] if isinstance(alerts, dict) else alerts
     env = members[0].get("environment", "")
@@ -1561,7 +1574,7 @@ def handle_repeat(
             LOG.error("repeat: failed to write back to alert %s: %s", alert["id"], exc)
 
     endpoints = env_endpoints(env)
-    if endpoints is not None:
+    if announce and endpoints is not None:
         try:
             post_slack(session, endpoints[1], text)
         except requests.RequestException as exc:
@@ -1569,7 +1582,7 @@ def handle_repeat(
 
     LOG.info(
         "repeat %d of incident %s (last analysed %s): env=%s event=%s alerts=%d objects=%s, "
-        "no investigation",
+        "no investigation%s",
         rec.count,
         rec.incident_id,
         rec.analysed_at,
@@ -1577,7 +1590,18 @@ def handle_repeat(
         members[0].get("event", ""),
         len(members),
         ",".join(group_objects(members)),
+        "" if announce else ", not announced (REPEAT_NOTICE_SECONDS)",
     )
+
+
+def claim_repeat_notice(r: "redis.Redis", cfg: Config, members: list[dict]) -> bool:
+    """True if this problem's repeat may be announced in Slack now (once per period)."""
+    if cfg.repeat_notice_seconds <= 0:
+        return True
+    env, event = members[0].get("environment", ""), members[0].get("event", "")
+    causes = sorted(set().union(*(cause_keys(a) for a in members)))
+    key = f"holmes:repeat-notice:{env}:{event}:{'|'.join(causes)}"
+    return bool(r.set(key, "1", nx=True, ex=cfg.repeat_notice_seconds))
 
 
 # --------------------------------------------------------------------------
@@ -1669,7 +1693,7 @@ def run_environment(
         # The cooldown claim stops a repeat being announced every cycle if
         # writing the "repeat" mark back to Alerta fails.
         if _claim_cooldowns(r, cfg, env, leads):
-            handle_repeat(session, r, cfg, members, keys)
+            handle_repeat(session, r, cfg, members, keys, claim_repeat_notice(r, cfg, members))
     if not fresh:
         return
 

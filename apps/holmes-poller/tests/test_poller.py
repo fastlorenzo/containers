@@ -412,6 +412,7 @@ def test_repeat_inside_window_costs_nothing(k8s_infra_env, cfg):
 
 
 def test_repeat_count_keeps_climbing(k8s_infra_env, cfg):
+    cfg.repeat_notice_seconds = 0  # announce every repeat, as 0.4.x did
     r = FakeRedis()
     _cycle(FakeSession(alerts=[ksm_job_failed("j1")]), r, cfg)
     texts = []
@@ -1189,3 +1190,37 @@ def test_cutover_old_alert_left_open_goes_stale_instead_of_being_investigated(k8
     s = FakeSession(alerts=[old])
     _cycle(s, FakeRedis(), cfg)
     assert _chat_posts(s) == []
+
+
+
+def test_repeat_of_a_cronjob_failing_every_run_is_announced_once_per_day(k8s_infra_env, cfg):
+    # With `resource` = the Job, every failed run is a new Alerta alert, and
+    # the previous run's alert has usually resolved before the next fires.
+    r = FakeRedis()
+    run = lambda n: ksm_alert(f"r{n}", "KubeJobFailed", "elastic", "job_name", f"risk-inventory-fleet-2995{n:04d}",  # noqa: E731
+                              resource=f"elastic/job/risk-inventory-fleet-2995{n:04d}")
+    first = FakeSession(alerts=[run(1)], analysis="the fleet job lacks a secret")
+    _cycle(first, r, cfg)
+    assert len(_chat_posts(first)) == 1
+    posts, marks = [], []
+    for n in range(2, 8):  # six more failed runs, 30 min apart
+        r.advance(1800)
+        s = FakeSession(alerts=[run(n)])
+        _cycle(s, r, cfg)
+        assert _chat_posts(s) == []
+        posts += _slack_posts(s)
+        marks += [a["holmesInvestigated"] for a in _attrs(s)]
+    assert len(posts) == 1 and ":repeat:" in posts[0]["json"]["text"]
+    assert marks == ["repeat"] * 6  # every run is still marked and noted in Alerta
+    r.advance(86400)
+    s = FakeSession(alerts=[run(9)])
+    _cycle(s, r, cfg)
+    assert len(_slack_posts(s)) == 1  # next day: announced again
+    assert poller.get_daily_budget_spent(r) == 0  # yesterday's charge has expired; no new one
+
+
+def test_repeat_notice_is_a_setting(base_env):
+    base_env.setenv("REPEAT_NOTICE_SECONDS", "0")
+    c = poller.load_config()
+    assert c.repeat_notice_seconds == 0
+    assert "REPEAT_NOTICE_SECONDS=0" in poller.describe_limits(c)
