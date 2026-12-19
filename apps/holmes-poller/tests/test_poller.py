@@ -43,13 +43,23 @@ class FakeSession:
     `alerts` is what Alerta's GET /alerts returns (run_cycle tests).
     """
 
-    def __init__(self, holmes_status=200, alerts=None, analysis="root cause", chat_payload=None, slack_status=200):
+    def __init__(
+        self,
+        holmes_status=200,
+        alerts=None,
+        analysis="root cause",
+        chat_payload=None,
+        slack_status=200,
+        slack_api_payload=None,
+    ):
         self.holmes_status = holmes_status
         self.alerts = alerts or []
         self.analysis = analysis
         # Full /api/chat body (e.g. with metadata); default {"analysis": ...}.
         self.chat_payload = chat_payload
         self.slack_status = slack_status
+        # chat.postMessage reply; default {"ok": True}.
+        self.slack_api_payload = slack_api_payload
         self.posts = []
         self.puts = []
 
@@ -61,6 +71,9 @@ class FakeSession:
         if url.endswith("/api/chat"):
             payload = self.chat_payload if self.chat_payload is not None else {"analysis": self.analysis}
             return FakeResponse(self.holmes_status, payload=payload, url=url)
+        if url == poller.SLACK_API_URL:
+            payload = self.slack_api_payload if self.slack_api_payload is not None else {"ok": True}
+            return FakeResponse(200, payload=payload, url=url)
         return FakeResponse(self.slack_status, url=url)
 
     def put(self, url, json=None, headers=None, timeout=None):
@@ -1224,3 +1237,120 @@ def test_repeat_notice_is_a_setting(base_env):
     c = poller.load_config()
     assert c.repeat_notice_seconds == 0
     assert "REPEAT_NOTICE_SECONDS=0" in poller.describe_limits(c)
+
+
+# --- Slack routing: channels per purpose with the bot token (0.6.0) ----------------
+
+BOT_TOKEN = "xoxb-test-" + "9" * 24
+
+
+@pytest.fixture
+def bot_env(k8s_infra_env):
+    k8s_infra_env.setenv("SLACK_BOT_TOKEN", BOT_TOKEN)
+    k8s_infra_env.setenv("SLACK_CHANNEL_INCIDENTS", "#incidents")
+    k8s_infra_env.setenv("SLACK_CHANNEL_AUTOMATION", "#automation")
+    return k8s_infra_env
+
+
+def _bot_posts(session, channel=None):
+    return [
+        p
+        for p in session.posts
+        if p["url"] == poller.SLACK_API_URL and (channel is None or p["json"]["channel"] == channel)
+    ]
+
+
+def test_without_a_bot_token_the_channels_are_ignored(k8s_infra_env, cfg):
+    # 0.5.x behaviour until both settings are there: the env's webhook only.
+    k8s_infra_env.setenv("SLACK_CHANNEL_INCIDENTS", "#incidents")
+    session = FakeSession()
+    poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [dict(ALERT)], [])
+    assert _bot_posts(session) == []
+    (rca,) = _slack_posts(session)
+    assert ":mag:" in rca["json"]["text"]
+
+
+def test_rca_goes_to_the_incidents_channel(bot_env, cfg):
+    session = FakeSession()
+    poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [dict(ALERT)], [])
+    (rca,) = _bot_posts(session, "#incidents")
+    assert ":mag:" in rca["json"]["text"] and "env k8s-infra" in rca["json"]["text"]
+    assert rca["headers"] == {"Authorization": f"Bearer {BOT_TOKEN}"}
+    assert _slack_posts(session) == []  # the webhook is only the fallback
+
+
+def test_repeat_notice_goes_to_the_incidents_channel(bot_env, cfg):
+    r = FakeRedis()
+    _cycle(FakeSession(alerts=[ksm_job_failed("j1")], analysis="the fleet job lacks a secret"), r, cfg)
+    r.advance(86400)
+    second = FakeSession(alerts=[ksm_job_failed("j2", resource="10.42.3.70:8080")])
+    _cycle(second, r, cfg)
+    (notice,) = _bot_posts(second, "#incidents")
+    assert ":repeat:" in notice["json"]["text"]
+    assert _slack_posts(second) == []
+
+
+def test_no_answer_line_goes_to_the_automation_channel(bot_env, cfg):
+    session = FakeSession(chat_payload=LENGTH_PAYLOAD)
+    poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [_exhausted_alert()], [])
+    (line,) = _bot_posts(session, "#automation")
+    assert ":x: *AI RCA: no answer*" in line["json"]["text"]
+    assert _bot_posts(session, "#incidents") == [] and _slack_posts(session) == []
+    assert "holmesFailureNotified" in _attrs(session)[0]
+
+
+def test_budget_notice_goes_to_the_automation_channel(bot_env, cfg):
+    cfg.daily_budget = 1
+    r = FakeRedis()
+    poller.process_incident(FakeSession(chat_payload=LENGTH_PAYLOAD), r, cfg, "k8s-infra", [dict(ALERT)], [])
+    skipped = FakeSession()
+    poller.process_incident(skipped, r, cfg, "k8s-infra", [dict(ALERT, id="a2")], [])
+    (notice,) = _bot_posts(skipped, "#automation")
+    assert "stopped for today" in notice["json"]["text"]
+    assert _slack_posts(skipped) == []
+
+
+def test_automation_channel_unset_keeps_those_notices_on_the_webhook(bot_env, cfg):
+    bot_env.delenv("SLACK_CHANNEL_AUTOMATION")
+    session = FakeSession(chat_payload=LENGTH_PAYLOAD)
+    poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [_exhausted_alert()], [])
+    assert _bot_posts(session) == []
+    (line,) = _slack_posts(session)
+    assert "no answer" in line["json"]["text"]
+
+
+def test_refused_bot_post_falls_back_to_the_env_webhook(bot_env, cfg, caplog):
+    # Slack says ok=false with HTTP 200 (channel missing, bot not allowed in it):
+    # the message still reaches the old channel.
+    session = FakeSession(slack_api_payload={"ok": False, "error": "channel_not_found"})
+    with caplog.at_level(logging.ERROR, logger="holmes-poller"):
+        poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [dict(ALERT)], [])
+    assert len(_bot_posts(session, "#incidents")) == 1
+    (rca,) = _slack_posts(session)
+    assert ":mag:" in rca["json"]["text"]
+    assert "channel_not_found" in caplog.text
+    assert BOT_TOKEN not in caplog.text
+
+
+def test_refused_bot_post_without_a_webhook_leaves_the_episode_unannounced(bot_env, cfg):
+    bot_env.delenv("SLACK_WEBHOOK_K8S_INFRA")
+    session = FakeSession(chat_payload=LENGTH_PAYLOAD, slack_api_payload={"ok": False, "error": "not_in_channel"})
+    poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [_exhausted_alert()], [])
+    assert len(_bot_posts(session, "#automation")) == 1
+    (attrs,) = _attrs(session)
+    assert attrs["holmesInvestigated"] == "failed"
+    assert "holmesFailureNotified" not in attrs  # retried at the next exhaustion
+
+
+def test_env_without_webhook_is_served_by_the_incidents_channel(bot_env):
+    bot_env.delenv("SLACK_WEBHOOK_K8S_INFRA")
+    assert poller.env_endpoints("k8s-infra") == ("http://holmes", "")
+    bot_env.delenv("SLACK_CHANNEL_INCIDENTS")
+    # Analyses would have nowhere to go: the environment is not served.
+    assert poller.env_endpoints("k8s-infra") is None
+
+
+def test_slack_routing_start_up_line_has_channels_not_the_token(bot_env):
+    assert poller.describe_slack_routing() == "INCIDENTS=#incidents AUTOMATION=#automation"
+    bot_env.delenv("SLACK_BOT_TOKEN")
+    assert poller.describe_slack_routing() == "INCIDENTS=webhook AUTOMATION=webhook"
