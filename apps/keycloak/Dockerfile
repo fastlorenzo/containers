@@ -16,9 +16,13 @@ ADD --chown=1000:0 --chmod=0644 \
 # Build-time options, persisted into the image so the server starts with
 # `start --optimized` (no re-augmentation at every start). The runtime values
 # for these options must match, or the optimized start refuses to run.
-# scim-api is on by default since 26.8 and unused here.
+# scim-api is on by default since 26.8 and unused here. http-relative-path is
+# set explicitly because the keycloakx chart always passes KC_HTTP_RELATIVE_PATH,
+# and an explicit value differing from the (unset) persisted one stops the
+# optimized start.
 RUN /opt/keycloak/bin/kc.sh build \
       --db=postgres \
       --health-enabled=true \
       --metrics-enabled=true \
+      --http-relative-path=/ \
       --features-disabled=scim-api

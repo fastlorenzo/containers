@@ -17,7 +17,7 @@ func Test(t *testing.T) {
 	// ubi-micro base has no grep.
 	helpers.RequireCommandSucceeds(t, image, nil, "/bin/bash", "-c", `
 out="$(/opt/keycloak/bin/kc.sh show-config)" || exit 1
-for want in "kc.db" "postgres" "kc.health-enabled" "kc.metrics-enabled" "kc.features-disabled" "scim-api"; do
+for want in "kc.db" "postgres" "kc.health-enabled" "kc.metrics-enabled" "kc.http-relative-path" "kc.features-disabled" "scim-api"; do
   [[ "$out" == *"$want"* ]] || { echo "missing in show-config: $want"; echo "$out"; exit 1; }
 done
 `)
