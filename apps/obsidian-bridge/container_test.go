@@ -135,10 +135,125 @@ files = state.collection("SB").files
 assert stats.failed == ["7. Meetings/b.md"], stats
 assert files["7. Meetings/a.md"].file_id == "kept", files
 assert removed == ["older"], removed
-assert sorted(deleted) == ["a0", "b1", "older"], deleted
+# "older" left with its remove (which deletes the file too); only the rejected uploads need a DELETE.
+assert sorted(deleted) == ["a0", "b1"], deleted
 before = len(uploads)
 asyncio.run(sync_collection(client, cfg, state, spec))
 assert [u[0] for u in uploads[before:]] == ["b"], uploads`
+
+// rejectedUploadDeleteFailureFailsOneNote asserts that when Open WebUI rejects a note's file/add
+// and deleting that rejected upload then fails too, only that note is counted as failed: the pass
+// goes on and syncs the notes after it. delete_file is replaced so the error reaches sync.py
+// whatever the client itself swallows. Open WebUI is an httpx MockTransport.
+const rejectedUploadDeleteFailureFailsOneNote = `import asyncio, json, os, tempfile, types
+import httpx
+from bridge.state import State
+from bridge.sync import CollectionSpec, sync_collection
+from bridge.webui import WebUIClient, WebUIError
+vault = tempfile.mkdtemp()
+os.makedirs(os.path.join(vault, "7. Meetings"))
+for note in ("a", "b", "c"):
+    with open(os.path.join(vault, "7. Meetings", note + ".md"), "w") as fh:
+        fh.write(note + "\n")
+uploads = []
+def handler(req):
+    if req.method == "POST" and req.url.path == "/api/v1/files/":
+        uploads.append("up" + str(len(uploads)))
+        return httpx.Response(200, json={"id": uploads[-1]})
+    if req.url.path.endswith("/file/add") and json.loads(req.content)["file_id"] == "up0":
+        return httpx.Response(400, json={"detail": "400: The content provided is empty."})
+    return httpx.Response(200, json={})
+client = WebUIClient("http://webui", "k")
+client._client = httpx.AsyncClient(base_url="http://webui", transport=httpx.MockTransport(handler))
+async def delete_file(file_id):
+    raise WebUIError("DELETE /api/v1/files/" + file_id + " -> 503", status=503)
+client.delete_file = delete_file
+cfg = types.SimpleNamespace(dry_run=False, vault_path=vault, upload_delay_ms=0, state_path=vault + "/.s")
+state = State()
+state.collection("SB").kid = "kid"
+stats = asyncio.run(sync_collection(client, cfg, state, CollectionSpec(name="SB", description="d")))
+files = state.collection("SB").files
+assert stats.failed == ["7. Meetings/a.md"], stats
+assert stats.added == 2, stats
+assert sorted(files) == ["7. Meetings/b.md", "7. Meetings/c.md"], files`
+
+// removalFailureFailsOneNote asserts that when retiring a note gone from the vault raises, the
+// end-of-pass removal loop counts only that note as failed and keeps its record (retried next
+// pass), while the other vanished note is still removed and the pass returns normally.
+// remove_file_from_collection is replaced so the error reaches sync.py whatever the client swallows.
+const removalFailureFailsOneNote = `import asyncio, os, tempfile, types
+import httpx
+from bridge.state import FileRecord, State
+from bridge.sync import CollectionSpec, sync_collection
+from bridge.webui import WebUIClient
+vault = tempfile.mkdtemp()
+os.makedirs(os.path.join(vault, "7. Meetings"))
+with open(os.path.join(vault, "7. Meetings", "kept.md"), "w") as fh:
+    fh.write("kept\n")
+def handler(req):
+    return httpx.Response(200, json={"id": "up"} if req.url.path == "/api/v1/files/" else {})
+client = WebUIClient("http://webui", "k")
+client._client = httpx.AsyncClient(base_url="http://webui", transport=httpx.MockTransport(handler))
+retired = []
+async def remove_file_from_collection(kid, file_id):
+    if file_id == "f-bad":
+        raise RuntimeError("unexpected client error")
+    retired.append(file_id)
+    return True
+client.remove_file_from_collection = remove_file_from_collection
+cfg = types.SimpleNamespace(dry_run=False, vault_path=vault, upload_delay_ms=0, state_path=vault + "/.s")
+state = State()
+entry = state.collection("SB")
+entry.kid = "kid"
+entry.files["7. Meetings/gone-bad.md"] = FileRecord(sha="0", file_id="f-bad")
+entry.files["7. Meetings/gone-ok.md"] = FileRecord(sha="0", file_id="f-ok")
+stats = asyncio.run(sync_collection(client, cfg, state, CollectionSpec(name="SB", description="d")))
+assert stats.failed == ["7. Meetings/gone-bad.md"], stats
+assert stats.removed == 1 and stats.added == 1, stats
+assert retired == ["f-ok"], retired
+assert sorted(entry.files) == ["7. Meetings/gone-bad.md", "7. Meetings/kept.md"], entry.files`
+
+// updateRetiresWithoutRedundantDelete asserts that an updated note's previous version is retired
+// with one file/remove (delete_file=true, which deletes the file too) and no follow-up DELETE,
+// which on Open WebUI only 404s and logs a warning per update. If the remove fails (the file was
+// already detached), the DELETE still runs so the old file cannot stay orphaned.
+const updateRetiresWithoutRedundantDelete = `import asyncio, json, os, tempfile, types
+import httpx
+from bridge.state import FileRecord, State
+from bridge.sync import CollectionSpec, sync_collection
+vault = tempfile.mkdtemp()
+os.makedirs(os.path.join(vault, "7. Meetings"))
+for note in ("a", "b"):
+    with open(os.path.join(vault, "7. Meetings", note + ".md"), "w") as fh:
+        fh.write(note + " v2\n")
+removes, deletes, uploads = [], [], []
+def handler(req):
+    path = req.url.path
+    if req.method == "POST" and path == "/api/v1/files/":
+        uploads.append("new" + str(len(uploads)))
+        return httpx.Response(200, json={"id": uploads[-1]})
+    if path.endswith("/file/remove"):
+        fid = json.loads(req.content)["file_id"]
+        removes.append((fid, req.url.params.get("delete_file")))
+        if fid == "old-b":
+            return httpx.Response(400, json={"detail": "file not found in knowledge"})
+    if req.method == "DELETE":
+        deletes.append(path.rsplit("/", 1)[-1])
+        return httpx.Response(404, json={"detail": "not found"})
+    return httpx.Response(200, json={})
+from bridge.webui import WebUIClient
+client = WebUIClient("http://webui", "k")
+client._client = httpx.AsyncClient(base_url="http://webui", transport=httpx.MockTransport(handler))
+cfg = types.SimpleNamespace(dry_run=False, vault_path=vault, upload_delay_ms=0, state_path=vault + "/.s")
+state = State()
+entry = state.collection("SB")
+entry.kid = "kid"
+entry.files["7. Meetings/a.md"] = FileRecord(sha="0", file_id="old-a")
+entry.files["7. Meetings/b.md"] = FileRecord(sha="0", file_id="old-b")
+stats = asyncio.run(sync_collection(client, cfg, state, CollectionSpec(name="SB", description="d")))
+assert stats.updated == 2 and not stats.failed, stats
+assert removes == [("old-a", "true"), ("old-b", "true")], removes
+assert deletes == ["old-b"], deletes`
 
 func Test(t *testing.T) {
 	image := helpers.GetTestImage("ghcr.io/fastlorenzo/obsidian-bridge:rolling")
@@ -154,4 +269,7 @@ func Test(t *testing.T) {
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", tokensAndAgentDir)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", mcpHostAllowlist)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", duplicateContentAdoptsIndexedCopy)
+	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", rejectedUploadDeleteFailureFailsOneNote)
+	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", removalFailureFailsOneNote)
+	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", updateRetiresWithoutRedundantDelete)
 }

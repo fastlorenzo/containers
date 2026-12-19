@@ -132,8 +132,7 @@ async def _adopt_indexed_copy(
         keep = str(min(current, key=lambda f: f.get("created_at") or 0)["id"])
         for stale in (f for f in mine if f.get("hash") != sha):
             LOG.info("retiring superseded copy %s of %s", stale["id"], relpath)
-            await client.remove_file_from_collection(entry.kid, stale["id"])
-            await client.delete_file(stale["id"])
+            await client.retire_file(entry.kid, stale["id"])
         return keep
     except Exception as exc:  # noqa: BLE001 - recovery is best effort; the note just stays failed
         LOG.warning("could not adopt indexed copy of %s: %s", relpath, exc)
@@ -191,8 +190,7 @@ async def sync_collection(
             # Detach the superseded version first so a mid-flight failure
             # cannot leave two copies of the same note in the collection.
             if previous:
-                await client.remove_file_from_collection(entry.kid, previous.file_id)
-                await client.delete_file(previous.file_id)
+                await client.retire_file(entry.kid, previous.file_id)
 
             file_id = await client.upload_file(upload_name(relpath), rendered.encode("utf-8"))
         except Exception as exc:  # noqa: BLE001 - one bad note must not stop the pass
@@ -209,7 +207,18 @@ async def sync_collection(
                 # Refused outright, so the upload was never attached: drop it
                 # rather than leave one orphan in the file store per pass.
                 # Timeouts and 5xx keep it, since the add may still finish.
-                await client.delete_file(file_id)
+                # The delete is guarded too: an error escaping it here would
+                # otherwise abort the whole pass instead of failing one note.
+                try:
+                    await client.delete_file(file_id)
+                except Exception as delete_exc:  # noqa: BLE001 - same rule as above
+                    LOG.warning(
+                        "sync failed for %s: %s; deleting rejected upload %s also failed: %s",
+                        relpath, exc, file_id, delete_exc,
+                    )
+                    stats.failed.append(relpath)
+                    entry.files.pop(relpath, None)
+                    continue
                 if exc.duplicate:
                     adopted = await _adopt_indexed_copy(client, entry, relpath, sha, listing)
             if adopted is None:
@@ -239,8 +248,14 @@ async def sync_collection(
         if cfg.dry_run:
             LOG.info("[dry-run] would remove %s", relpath)
         else:
-            await client.remove_file_from_collection(entry.kid, record.file_id)
-            await client.delete_file(record.file_id)
+            # Same rule as the upload loop: one note gone from the vault must
+            # not end the pass. Its record stays, so the next pass retries it.
+            try:
+                await client.retire_file(entry.kid, record.file_id)
+            except Exception as exc:  # noqa: BLE001 - one bad note must not stop the pass
+                LOG.warning("removing %s (%s) failed: %s", relpath, record.file_id, exc)
+                stats.failed.append(relpath)
+                continue
         del entry.files[relpath]
         stats.removed += 1
 
