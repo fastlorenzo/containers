@@ -1,0 +1,6 @@
+# Standard app rules, plus the sources and requirements that the Dockerfile
+# COPYs into the image. Be careful not to ignore any files that are needed in
+# the build process.
+/*
+!src/
+!requirements.txt
