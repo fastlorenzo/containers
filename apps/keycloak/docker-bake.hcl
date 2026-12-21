@@ -8,7 +8,7 @@ variable "VERSION" {
   // A minor Keycloak bump migrates the database schema one way: k8s-infra
   // never auto-merges this image (.github/renovate/autoMerge.json5 there).
   // renovate: datasource=docker depName=quay.io/keycloak/keycloak
-  default = "26.8.3"
+  default = "26.8.4"
 }
 
 variable "SOURCE" {
