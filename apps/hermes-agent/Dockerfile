@@ -22,7 +22,7 @@ USER root
 # installed", seen 2026-12-16). Run the package's own install.cjs explicitly,
 # and fail the build if `claude --version` does not answer.
 # renovate: datasource=npm depName=@anthropic-ai/claude-code
-ARG CLAUDE_CODE_VERSION=2.1.348
+ARG CLAUDE_CODE_VERSION=2.1.353
 RUN npm install -g --prefix /usr/local --no-audit --no-fund --ignore-scripts \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && \
     node "$(npm root -g --prefix /usr/local)/@anthropic-ai/claude-code/install.cjs" && \
