@@ -6,7 +6,7 @@ variable "APP" {
 
 variable "VERSION" {
   // renovate: datasource=docker depName=docker.io/alerta/alerta-web
-  default = "9.2.0"
+  default = "9.3.0"
 }
 
 variable "SOURCE" {
