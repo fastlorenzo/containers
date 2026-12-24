@@ -57,6 +57,11 @@ SLACK_CHANNEL_AUTOMATION, both through chat.postMessage with SLACK_BOT_TOKEN.
 Unset, or when that post fails, a message goes to the environment's
 SLACK_WEBHOOK_<ENV> as before.
 
+An analysis is a short card (what, why, what to do) with the full text in its
+thread; a repeat is a short reply in that thread, also shown in the channel
+(0.7.0, see slack_format.py). A webhook can't start a thread, so there only the
+card is posted; the full text is always in the Alerta note.
+
 Import-safe: no environment reads or side effects happen at import time.
 All configuration parsing happens inside main() / load_config().
 """
@@ -73,6 +78,8 @@ from typing import Any
 
 import redis
 import requests
+
+import slack_format as fmt
 
 LOG = logging.getLogger("holmes-poller")
 
@@ -503,18 +510,38 @@ def holmes_failure_reason(exc: Exception, holmes_timeout: int) -> str:
     return f"Holmes request failed ({type(exc).__name__})"
 
 
-def _post_webhook(session: requests.Session, webhook_url: str, text: str) -> None:
-    resp = session.post(webhook_url, json={"text": text}, timeout=30)
+def _post_webhook(
+    session: requests.Session, webhook_url: str, text: str, blocks: list[dict] | None = None
+) -> None:
+    body = {"text": text} | ({"blocks": blocks} if blocks else {})
+    resp = session.post(webhook_url, json=body, timeout=30)
     resp.raise_for_status()
 
 
-def _post_chat_message(session: requests.Session, channel: str, text: str) -> None:
-    """chat.postMessage with the bot token. Slack reports most errors as HTTP 200
-    with ok=false (channel_not_found, not_in_channel, ...): those raise too."""
+def _post_chat_message(
+    session: requests.Session,
+    channel: str,
+    text: str,
+    blocks: list[dict] | None = None,
+    thread_ts: str = "",
+    broadcast: bool = False,
+) -> str:
+    """chat.postMessage with the bot token; returns the message's ts. Slack reports most
+    errors as HTTP 200 with ok=false (channel_not_found, not_in_channel, ...): those raise too.
+
+    `thread_ts` makes it a reply; `broadcast` shows that reply in the channel as well.
+    """
+    message: dict[str, Any] = {"channel": channel, "text": text}
+    if blocks:
+        message["blocks"] = blocks
+    if thread_ts:
+        message["thread_ts"] = thread_ts
+        if broadcast:
+            message["reply_broadcast"] = True
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
     resp = session.post(
         SLACK_API_URL,
-        json={"channel": channel, "text": text},
+        json=message,
         headers={"Authorization": f"Bearer {token}"},
         timeout=30,
     )
@@ -526,19 +553,23 @@ def _post_chat_message(session: requests.Session, channel: str, text: str) -> No
     if not isinstance(body, dict) or not body.get("ok"):
         error = body.get("error", "unknown") if isinstance(body, dict) else "unknown"
         raise requests.HTTPError(f"Slack chat.postMessage to {channel}: {error}", response=resp)
+    return str(body.get("ts") or "")
 
 
-def post_slack(session: requests.Session, env: str, purpose: str, text: str) -> None:
-    """Post `text` for an environment and purpose (see "Slack routing").
+def post_slack(
+    session: requests.Session, env: str, purpose: str, text: str, blocks: list[dict] | None = None
+) -> str:
+    """Post a message for an environment and purpose (see "Slack routing").
 
-    Raises requests.RequestException when no destination took the message.
+    Returns its ts, or "" when it went to a webhook (which can't have a thread).
+    `text` is what notifications show when there are `blocks`. Raises
+    requests.RequestException when no destination took the message.
     """
     channel = slack_channel(purpose)
     webhook = env_slack_webhook(env)
     if channel:
         try:
-            _post_chat_message(session, channel, text)
-            return
+            return _post_chat_message(session, channel, text, blocks)
         except requests.RequestException as exc:
             if not webhook:
                 raise
@@ -547,7 +578,44 @@ def post_slack(session: requests.Session, env: str, purpose: str, text: str) -> 
             )
     if not webhook:
         raise requests.RequestException(f"no Slack destination for env {env} ({purpose})")
-    _post_webhook(session, webhook, text)
+    _post_webhook(session, webhook, text, blocks)
+    return ""
+
+
+# Slack accepts about one message per second in a channel.
+_THREAD_PAUSE_SECONDS = 1.0
+
+
+def post_incident(
+    session: requests.Session,
+    env: str,
+    text: str,
+    blocks: list[dict],
+    analysis: str,
+    thread_ts: str = "",
+) -> str:
+    """Post a card to the incidents channel; returns the ts of its thread ("" without one).
+
+    With `thread_ts` the card is a reply in that thread, also shown in the channel, and the
+    analysis is already there. Otherwise it is a new message with the analysis below it. Raises
+    only when the card itself could not be delivered.
+    """
+    channel = slack_channel(SLACK_INCIDENTS)
+    if thread_ts and channel:
+        try:
+            _post_chat_message(session, channel, text, blocks, thread_ts, broadcast=True)
+            return thread_ts
+        except requests.RequestException as exc:
+            LOG.warning("slack: reply in thread failed, posting a new message: %s", exc)
+    ts = post_slack(session, env, SLACK_INCIDENTS, text, blocks)
+    if ts and channel:
+        try:
+            for part in fmt.thread_messages(analysis):
+                time.sleep(_THREAD_PAUSE_SECONDS)
+                _post_chat_message(session, channel, part, [fmt.section(part)], ts)
+        except requests.RequestException as exc:
+            LOG.error("slack: the analysis is not complete in the thread: %s", exc)
+    return ts
 
 
 # --------------------------------------------------------------------------
@@ -894,15 +962,21 @@ def record_analysis(
     incident_id: str,
     analysis: str,
     analysed_at: str,
+    summary: fmt.Summary | None = None,
 ) -> None:
     if cfg.recurrence_window_seconds <= 0:
         return
+    summary = summary or fmt.Summary()
     env, event = alert.get("environment", ""), alert.get("event", "")
     record = {
         "incidentId": incident_id,
         "analysedAt": analysed_at,
         "severity": alert.get("severity", ""),
-        "analysis": analysis[:_STORED_ANALYSIS_CHARS],
+        "analysis": fmt.split_summary(analysis)[1][:_STORED_ANALYSIS_CHARS],
+        "what": summary.what,
+        "why": summary.why,
+        "certainty": summary.certainty,
+        "action": summary.action,
         "count": 1,
     }
     for obj in alert_identity(alert):
@@ -912,12 +986,22 @@ def record_analysis(
         r.expire(key, cfg.recurrence_window_seconds)
 
 
+def record_thread(r: "redis.Redis", keys: list[str], ts: str) -> None:
+    """Remember the Slack thread of an analysis, so its repeats are posted there."""
+    for key in keys if ts else []:
+        # HSET on an expired key would recreate it without a TTL.
+        if r.exists(key):
+            r.hset(key, mapping={"threadTs": ts})
+
+
 @dataclass
 class Recurrence:
     count: int
     incident_id: str
     analysed_at: str
     analysis: str
+    summary: fmt.Summary
+    thread_ts: str = ""
 
 
 def _usable(stored: dict[str, str], severity: int) -> bool:
@@ -997,11 +1081,18 @@ def count_recurrence(r: "redis.Redis", keys: list[str]) -> Recurrence:
         count = max(count, int(r.hincrby(key, "count", 1)))
         if stored.get("analysedAt", "") >= latest.get("analysedAt", ""):
             latest = stored
+    analysis = latest.get("analysis", "")
+    summary = fmt.Summary(
+        **{name: latest.get(name, "") for name in ("what", "why", "certainty", "action")}
+    )
     return Recurrence(
         count=count,
         incident_id=latest.get("incidentId", ""),
         analysed_at=latest.get("analysedAt", ""),
-        analysis=latest.get("analysis", ""),
+        analysis=analysis,
+        # Analyses stored before 0.7.0 have no summary.
+        summary=summary if summary.why or summary.action else fmt.salvage(analysis),
+        thread_ts=latest.get("threadTs", ""),
     )
 
 
@@ -1326,6 +1417,8 @@ def build_prompt(env: str, incident_id: str, members: list[dict], other_alerts: 
         "end with a question or a request for confirmation. If a tool call fails, try a "
         "different approach; if data is unavailable, state the assumption you made and give "
         "your best conclusion from the evidence you have.",
+        "",
+        fmt.SUMMARY_INSTRUCTIONS,
     ]
 
     if other_alerts:
@@ -1350,20 +1443,99 @@ def build_prompt(env: str, incident_id: str, members: list[dict], other_alerts: 
     return "\n".join(lines)
 
 
-def build_slack_message(incident_id: str, env: str, members: list[dict], analysis: str, budget_count: int, daily_budget: int) -> str:
-    max_severity = max((a.get("severity", "") for a in members), key=severity_rank, default="")
-    events = describe_events(members)
-    header = (
-        f":mag: *AI RCA* `{incident_id}` — {events}, env {env}, severity {max_severity} "
-        f"(budget {budget_count}/{daily_budget})"
+def friendly_object(obj: str) -> str:
+    """'elastic/cronjob/x' -> 'elastic/x', '-/node/n1' -> 'n1', 'mail/alert/-' -> 'mail'."""
+    parts = _split_object(obj)
+    if parts is None:
+        return obj
+    return "/".join(p for p in (parts[0], parts[2]) if p and p != "-")
+
+
+def friendly_objects(alerts: list[dict], limit: int = 3) -> str:
+    names = list(dict.fromkeys(n for n in map(friendly_object, group_objects(alerts)) if n))
+    more = len(names) - limit
+    return ", ".join(names[:limit]) + (f" (+{more} more)" if more > 0 else "")
+
+
+def problem_title(alerts: list[dict]) -> str:
+    return " · ".join(p for p in (alerts[0].get("event", ""), friendly_objects(alerts)) if p)
+
+
+def worst_severity(alerts: list[dict]) -> str:
+    return max((a.get("severity", "") for a in alerts), key=severity_rank, default="")
+
+
+def summary_for(summaries: list[fmt.Summary], number: int) -> fmt.Summary | None:
+    """The summary entry about problem `number`; a lone entry without numbers covers all."""
+    for summary in summaries:
+        if number in summary.problems:
+            return summary
+    if len(summaries) == 1 and not summaries[0].problems:
+        return summaries[0]
+    return None
+
+
+def card_facts(alerts: list[dict]) -> str:
+    """'Warning · open since 24 Dec, 03:05'"""
+    since = min((s for s in map(open_since, alerts) if s), default=None)
+    facts = [fmt.escape(worst_severity(alerts).capitalize())]
+    if since:
+        facts.append(f"open since {fmt.local_time(since)}")
+    return " · ".join(facts)
+
+
+def build_slack_card(
+    incident_id: str, env: str, members: list[dict], analysis: str
+) -> tuple[str, list[dict]]:
+    """(notification text, blocks) for a new analysis. The analysis itself goes in the thread."""
+    problems = group_alerts(members)
+    summaries, _ = fmt.split_summary(analysis)
+    place = fmt.environment_name(env)
+    title = problem_title(problems[0]) if len(problems) == 1 else f"{len(problems)} problems"
+    blocks = [fmt.header(f"{fmt.severity_icon(worst_severity(members))} {place} · {title}")]
+    first = ""
+
+    # One section per cause, naming the problems it explains if there are several.
+    pending = list(enumerate(problems, 1))
+    while pending:
+        summary = summary_for(summaries, pending[0][0])
+        if summary is None and not summaries:
+            covered = pending  # No summary at all: one section for the whole incident.
+            summary = fmt.salvage(analysis)
+        else:
+            covered = [p for p in pending if p[0] == pending[0][0] or (
+                summary is not None and summary_for(summaries, p[0]) is summary
+            )]
+            summary = summary or fmt.Summary()
+        pending = [p for p in pending if p not in covered]
+        alert_text = covered[0][1][0].get("text", "") if len(covered) == 1 else ""
+        names = ""
+        if len(problems) > 1:
+            names = "\n".join(f"*{fmt.escape(problem_title(p))}*" for _, p in covered) + "\n"
+        blocks.append(fmt.section(fmt.clip_block(names + fmt.answer_lines(summary, alert_text))))
+        first = first or summary.why or summary.what
+
+    blocks.append(
+        fmt.context(
+            f"{card_facts(members)} · AI analysis `{fmt.escape(incident_id)}`\n"
+            "Full text: in the thread and in the note in Alerta"
+        )
     )
+    # Notifications show only this line.
+    text = f":mag: {place}: {describe_events(members)}" + (f" - {first}" if first else "")
+    return fmt.escape(fmt.clip(text, 400)), blocks
 
-    body = analysis
-    if len(body) > 3500:
-        body = body[:3500] + "\n\n_(truncated — full RCA stored as a note on the alert in Alerta)_"
 
-    footer = "_Novel failure mode? Ask Alix to draft/update a runbook._"
-    return f"{header}\n\n{body}\n\n{footer}"
+def build_note(incident_id: str, analysis: str) -> str:
+    """The Alerta note: the summary as readable lines, then the full analysis."""
+    summaries, rest = fmt.split_summary(analysis)
+    lines = [
+        f"{label}: {value}"
+        for s in summaries
+        for label, value in (("What", s.what), ("Why", s.why), ("Do", s.action))
+        if value
+    ]
+    return "\n\n".join(p for p in (incident_id, "\n".join(lines), rest) if p)
 
 
 def _ordinal(n: int) -> str:
@@ -1391,7 +1563,7 @@ def describe_events(members: list[dict]) -> str:
 def build_repeat_text(
     alerts: dict[str, Any] | list[dict[str, Any]], rec: Recurrence, window_seconds: int
 ) -> str:
-    """Repeat notice for Slack and the Alerta note: no new investigation was run."""
+    """The Alerta note of a repeat: no new investigation was run."""
     members = [alerts] if isinstance(alerts, dict) else alerts
     alert = members[0]
     objects = describe_objects(group_objects(members), limit=10)
@@ -1406,6 +1578,29 @@ def build_repeat_text(
     if len(body) > 3000:
         body = body[:3000] + "\n\n_(truncated)_"
     return f"{header}\n\nPrevious analysis:\n{body}"
+
+
+def build_repeat_card(
+    members: list[dict], rec: Recurrence, window_seconds: int
+) -> tuple[str, list[dict]]:
+    """(notification text, blocks) for a repeat: the known cause and next step, nothing else."""
+    place = fmt.environment_name(members[0].get("environment", ""))
+    times = f"{_ordinal(rec.count)} time {_window_text(window_seconds)}"
+    analysed = fmt.local_time(_parse_iso(rec.analysed_at), "{date_short_pretty}")
+    blocks = [
+        fmt.header(f":repeat: {place} · {problem_title(members)}"),
+        fmt.section(
+            f"*{times}.* Analysed before, so not again.\n"
+            + fmt.answer_lines(rec.summary, members[0].get("text", ""))
+        ),
+        fmt.context(
+            f"{card_facts(members)} · analysed {analysed} `{fmt.escape(rec.incident_id)}`\n"
+            "Full text: in the thread and in the note in Alerta"
+        ),
+    ]
+    known = rec.summary.why or rec.summary.what
+    text = f":repeat: {place}: {problem_title(members)}, {times}" + (f" - {known}" if known else "")
+    return fmt.escape(fmt.clip(text, 400)), blocks
 
 
 # --------------------------------------------------------------------------
@@ -1578,6 +1773,13 @@ def process_incident(
     budget_count = charge_daily_budget(r)
 
     now_iso = _now_iso()
+    summaries, _ = fmt.split_summary(analysis)
+    summary_of = {
+        alert["id"]: summary_for(summaries, number)
+        for number, problem in enumerate(group_alerts(members), 1)
+        for alert in problem
+    }
+    note = build_note(incident_id, analysis)
     for alert in members:
         try:
             put_alert_attributes(
@@ -1590,7 +1792,7 @@ def process_incident(
                     "incidentId": incident_id,
                 },
             )
-            put_alert_note(session, cfg, alert["id"], f"{incident_id}\n\n{analysis}")
+            put_alert_note(session, cfg, alert["id"], note)
         except requests.RequestException as exc:
             LOG.error(
                 "incident %s: failed to write RCA back to alert %s: %s",
@@ -1600,11 +1802,19 @@ def process_incident(
             )
         # Remember the analysis per failing object, so the next episode of
         # the same problem within RECURRENCE_WINDOW_SECONDS reuses it.
-        record_analysis(r, cfg, alert, incident_id, analysis, now_iso)
+        record_analysis(
+            r, cfg, alert, incident_id, analysis, now_iso, summary_of.get(alert["id"])
+        )
 
-    slack_text = build_slack_message(incident_id, env, members, analysis, budget_count, cfg.daily_budget)
+    text, blocks = build_slack_card(incident_id, env, members, analysis)
     try:
-        post_slack(session, env, SLACK_INCIDENTS, slack_text)
+        thread_ts = post_incident(session, env, text, blocks, analysis)
+        keys = [
+            _recurrence_key(a.get("environment", ""), a.get("event", ""), obj)
+            for a in members
+            for obj in alert_identity(a)
+        ]
+        record_thread(r, keys, thread_ts)
     except requests.RequestException as exc:
         # The investigation itself succeeded and the RCA is already stored on
         # the alerts, so this is a delivery failure only. Recording it as an
@@ -1673,7 +1883,12 @@ def handle_repeat(
     endpoints = env_endpoints(env)
     if announce and endpoints is not None:
         try:
-            post_slack(session, env, SLACK_INCIDENTS, text)
+            card_text, blocks = build_repeat_card(members, rec, cfg.recurrence_window_seconds)
+            thread_ts = post_incident(
+                session, env, card_text, blocks, rec.analysis, rec.thread_ts
+            )
+            if thread_ts != rec.thread_ts:
+                record_thread(r, keys, thread_ts)
         except requests.RequestException as exc:
             LOG.error("repeat: slack post failed for %d alert(s): %s", len(members), exc)
 
