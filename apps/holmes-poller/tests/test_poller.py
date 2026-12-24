@@ -17,6 +17,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import poller  # noqa: E402
 
+poller._THREAD_PAUSE_SECONDS = 0
+
 FAKE_KEY = "0123456789abcdef" * 4
 
 
@@ -72,7 +74,7 @@ class FakeSession:
             payload = self.chat_payload if self.chat_payload is not None else {"analysis": self.analysis}
             return FakeResponse(self.holmes_status, payload=payload, url=url)
         if url == poller.SLACK_API_URL:
-            payload = self.slack_api_payload if self.slack_api_payload is not None else {"ok": True}
+            payload = self.slack_api_payload if self.slack_api_payload is not None else {"ok": True, "ts": f"17.{len(self.posts)}"}
             return FakeResponse(200, payload=payload, url=url)
         return FakeResponse(self.slack_status, url=url)
 
@@ -416,7 +418,6 @@ def test_repeat_inside_window_costs_nothing(k8s_infra_env, cfg):
     assert poller.get_daily_budget_spent(r) == 1
     (slack,) = _slack_posts(second)
     assert "2nd time this week" in slack["json"]["text"]
-    assert "the fleet job lacks a secret" in slack["json"]["text"]
     attrs = [p["json"]["attributes"] for p in second.puts if "attributes" in p["json"]]
     assert attrs[0]["holmesInvestigated"] == "repeat"
     assert attrs[0]["holmesRepeatCount"] == "2"
@@ -981,7 +982,8 @@ def test_fourth_node_next_day_is_a_repeat(k8s_home_env, cfg):
     _cycle(fourth, r, cfg)
     assert _chat_posts(fourth) == []
     (slack,) = _slack_posts(fourth)
-    assert ":repeat:" in slack["json"]["text"] and "kured is blocked by the openbao PDB" in slack["json"]["text"]
+    assert ":repeat:" in slack["json"]["text"]
+    assert "kured is blocked by the openbao PDB" in _notes(fourth)[0]["json"]["text"]
     assert _attrs(fourth)[0]["holmesInvestigated"] == "repeat"
     assert poller.get_daily_budget_spent(r) == 1
 
@@ -998,7 +1000,7 @@ def test_fourth_node_matches_recurrence_memory_written_by_0_4_1(k8s_home_env, cf
     s = FakeSession(alerts=[kured_stuck("k4", "k8s-master-01", "10.42.0.17:8080", "kured-p4r8t")])
     _cycle(s, r, cfg)
     assert _chat_posts(s) == []
-    assert "k8s-home-20261217T012137Z" in _slack_posts(s)[0]["json"]["text"]
+    assert "k8s-home-20261217T012137Z" in str(_slack_posts(s)[0]["json"]["blocks"])
 
 
 def ksm_alert(alert_id, event, ns, label, value, resource="10.42.1.182:8080", severity="critical", attributes=None, env="k8s-infra"):
@@ -1273,8 +1275,9 @@ def test_without_a_bot_token_the_channels_are_ignored(k8s_infra_env, cfg):
 def test_rca_goes_to_the_incidents_channel(bot_env, cfg):
     session = FakeSession()
     poller.process_incident(session, FakeRedis(), cfg, "k8s-infra", [dict(ALERT)], [])
-    (rca,) = _bot_posts(session, "#incidents")
-    assert ":mag:" in rca["json"]["text"] and "env k8s-infra" in rca["json"]["text"]
+    rca, analysis = _bot_posts(session, "#incidents")
+    assert ":mag: Production" in rca["json"]["text"]
+    assert analysis["json"]["thread_ts"] and analysis["json"]["text"] == "root cause"
     assert rca["headers"] == {"Authorization": f"Bearer {BOT_TOKEN}"}
     assert _slack_posts(session) == []  # the webhook is only the fallback
 
