@@ -2,4 +2,4 @@ fastapi==0.168.5
 uvicorn==0.58.0
 httpx==0.29.0
 PyYAML==6.0.5
-mcp==1.30.0
+mcp==2.4.1
