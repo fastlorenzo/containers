@@ -6,7 +6,7 @@ variable "APP" {
 
 variable "VERSION" {
   // renovate: datasource=docker depName=docker.io/nousresearch/hermes-agent
-  default = "v1.1.1"
+  default = "v1.1.2"
 }
 
 variable "SOURCE" {
