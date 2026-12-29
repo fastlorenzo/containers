@@ -108,6 +108,14 @@
       schedule: ["before 6am on monday"],
     },
     {
+      // Same reason, same window: a gh bump also rebuilds hermes-agent and
+      // restarts the pod. Scoped to the app; the repo's own gh is a mise tool.
+      description: ["Weekly GitHub CLI updates (hermes-agent)"],
+      matchFileNames: ["apps/hermes-agent/**"],
+      matchPackageNames: ["cli/cli"],
+      schedule: ["before 6am on monday"],
+    },
+    {
       description: ["Allowed Ubuntu Version for Base Images"],
       matchDatasources: ["docker"],
       matchPackageNames: ["/ubuntu/"],

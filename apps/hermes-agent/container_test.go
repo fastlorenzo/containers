@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"regexp"
 	"testing"
 
 	helpers "github.com/home-operations/containers/tests"
@@ -73,6 +75,29 @@ if printf '%s\n' "$out" | grep -qiE 'cannot find (module|package)|ERR_MODULE_NOT
 fi
 `
 
+const ghCheck = `
+set -eu
+gh --version
+gh --version | grep -qF "gh version $1 "
+test "$(command -v gh)" = /usr/local/bin/gh
+test "$(stat -c %U:%G:%a /usr/local/bin/gh)" = root:root:755
+`
+
+// pinnedGhVersion reads GH_VERSION from the Dockerfile next to this test, so
+// a Renovate bump needs no second edit here.
+func pinnedGhVersion(t *testing.T) string {
+	t.Helper()
+	dockerfile, err := os.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^ARG GH_VERSION=v(\S+)$`).FindSubmatch(dockerfile)
+	if m == nil {
+		t.Fatal("no ARG GH_VERSION=v... in the Dockerfile")
+	}
+	return string(m[1])
+}
+
 func Test(t *testing.T) {
 	image := helpers.GetTestImage("ghcr.io/fastlorenzo/hermes-agent:rolling")
 
@@ -80,6 +105,11 @@ func Test(t *testing.T) {
 	// Hermes services run as hermes (UID 10000) under s6: the CLI must work
 	// for that user too. HOME=/tmp keeps it away from root's home.
 	helpers.RequireCommandSucceeds(t, image, nil, "/command/s6-setuidgid", "hermes", "/usr/bin/env", "HOME=/tmp", "claude", "--version")
+
+	// GitHub CLI: the version pinned in the Dockerfile, root-owned, and
+	// usable by the runtime user.
+	helpers.RequireCommandSucceeds(t, image, nil, "/command/s6-setuidgid",
+		asHermes(ghCheck, pinnedGhVersion(t))...)
 
 	// WhatsApp bridge dependencies are baked (Dockerfile): nothing to install
 	// at pod start, and the bridge starts as the runtime user.
