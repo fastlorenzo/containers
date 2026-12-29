@@ -30,6 +30,26 @@ RUN npm install -g --prefix /usr/local --no-audit --no-fund --ignore-scripts \
     npm cache clean --force && \
     rm -rf /root/.npm /root/.claude /root/.claude.json /tmp/*
 
+# GitHub CLI, one static binary from the release tarball. Checked against the
+# release's own checksums file, so a version bump needs no second edit; that
+# catches a damaged or swapped download, not a compromised cli/cli release.
+# Root-owned like Claude Code. No login here: `gh` takes its token at runtime.
+# HOME points at the scratch folder so `gh --version` leaves nothing in /root.
+# renovate: datasource=github-releases depName=cli/cli
+ARG GH_VERSION=v2.108.0
+RUN tmp="$(mktemp -d)" && \
+    name="gh_${GH_VERSION#v}_linux_$(dpkg --print-architecture)" && \
+    url="https://github.com/cli/cli/releases/download/${GH_VERSION}" && \
+    curl -fsSL --retry 3 -o "${tmp}/gh.tar.gz" "${url}/${name}.tar.gz" && \
+    curl -fsSL --retry 3 -o "${tmp}/sums" "${url}/gh_${GH_VERSION#v}_checksums.txt" && \
+    sum="$(sed -n "s/  ${name}\.tar\.gz\$//p" "${tmp}/sums")" && \
+    echo "${sum}  ${tmp}/gh.tar.gz" | sha256sum -c - && \
+    tar -xzf "${tmp}/gh.tar.gz" -C "${tmp}" --no-same-owner "${name}/bin/gh" && \
+    install -o root -g root -m 0755 "${tmp}/${name}/bin/gh" /usr/local/bin/gh && \
+    HOME="${tmp}" gh --version | tee "${tmp}/version" && \
+    grep -qF "gh version ${GH_VERSION#v} " "${tmp}/version" && \
+    rm -rf "${tmp}"
+
 # WhatsApp bridge (Baileys, scripts/whatsapp-bridge): its dependencies are
 # baked here, so the pod never runs npm. Upstream leaves node_modules out of
 # the image, and the gateway, `hermes whatsapp` and dashboard pairing would
