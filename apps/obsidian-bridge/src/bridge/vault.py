@@ -7,6 +7,8 @@ import time
 import unicodedata
 from collections.abc import Iterator
 
+from .locking import LockUnavailable, vault_lock
+
 LOG = logging.getLogger("obsidian-bridge.vault")
 
 _SLUG_STRIP_RE = re.compile(r"[^\w\s-]", re.UNICODE)
@@ -105,6 +107,14 @@ def unique_path(vault_path: str, relpath: str) -> str:
     raise RuntimeError(f"could not find a free filename for {relpath!r}")
 
 
+def free_names(filename: str) -> Iterator[str]:
+    """`name.md`, then the `name (n).md` variants, in the order unique_path tries them."""
+    yield filename
+    stem, ext = os.path.splitext(filename)
+    for index in range(2, 1000):
+        yield f"{stem} ({index}){ext}"
+
+
 def write_note(vault_path: str, relpath: str, content: str) -> None:
     full = os.path.join(vault_path, relpath)
     os.makedirs(os.path.dirname(full), exist_ok=True)
@@ -112,7 +122,9 @@ def write_note(vault_path: str, relpath: str, content: str) -> None:
         handle.write(content)
 
 
-def prune_expired(vault_path: str, directories: tuple[str, ...], retention_days: int) -> list[str]:
+def prune_expired(
+    vault_path: str, directories: tuple[str, ...], retention_days: int, shared_path: str = ""
+) -> list[str]:
     """Delete transcripts older than the retention window; return their relpaths.
 
     Transcripts are the component that grows without bound — they reached
@@ -133,8 +145,9 @@ def prune_expired(vault_path: str, directories: tuple[str, ...], retention_days:
             try:
                 if os.path.getmtime(full) >= cutoff:
                     continue
-                os.unlink(full)
-            except OSError as exc:
+                with vault_lock(shared_path):
+                    os.unlink(full)
+            except (OSError, LockUnavailable) as exc:
                 LOG.warning("could not expire %s: %s", relpath, exc)
                 continue
             removed.append(relpath)
