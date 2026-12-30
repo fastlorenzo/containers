@@ -212,6 +212,21 @@ class Off(Http):
         self.assertIn("90", self.text(first))
         self.assertFalse((self.dir / "bridge/corrections").exists())
 
+    def test_the_first_start_with_a_shared_folder_that_is_not_there_yet(self):
+        """Captures must go on, also without the sync marker: only corrections need that."""
+        self.beat.unlink()
+        new = self.dir / "state of the volume/vault-shared"
+        self.serve(CORRECTIONS_AUTHORS=None, SHARED_PATH=str(new))
+        self.assertIn("90", self.text(self.note(WEB)))
+        self.assertTrue((new / "lock").exists())
+
+    def test_a_shared_folder_that_cannot_be_made(self):
+        """Not silently without the lock: the caller gets an error and nothing is written."""
+        self.serve(CORRECTIONS_AUTHORS=None, SHARED_PATH=str(self.beat / "impossible"))
+        r = self.http.post("/capture", json={"title": "t", "content": "c"}, headers={"authorization": f"Bearer {WEB}"})
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(self.files(), {})
+
     def test_without_a_shared_folder_as_before(self):
         self.serve(SHARED_PATH=None, CORRECTIONS_AUTHORS=None)
         with unittest.mock.patch("bridge.locking.fcntl.flock", side_effect=AssertionError):
