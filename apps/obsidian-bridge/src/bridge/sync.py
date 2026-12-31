@@ -264,7 +264,14 @@ async def sync_collection(
 
 async def sync_all(client: WebUIClient, cfg: Config, state: State) -> dict[str, SyncStats]:
     if not cfg.dry_run:
-        vault.prune_expired(cfg.vault_path, cfg.transcript_dirs, cfg.transcript_retention_days)
+        # In a thread: it may wait for the shared write lock.
+        await asyncio.to_thread(
+            vault.prune_expired,
+            cfg.vault_path,
+            cfg.transcript_dirs,
+            cfg.transcript_retention_days,
+            cfg.shared_path,
+        )
 
     results: dict[str, SyncStats] = {}
     for spec in collection_specs(cfg):

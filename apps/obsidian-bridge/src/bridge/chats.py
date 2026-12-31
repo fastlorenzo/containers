@@ -6,6 +6,7 @@ vault stays the one durable store, so `ob sync --continuous` carries chats to
 every Obsidian device alongside everything else.
 """
 
+import asyncio
 import logging
 import os
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from typing import Any
 
 from . import vault
 from .config import Config
+from .locking import LockUnavailable, vault_lock
 from .state import State
 from .webui import WebUIClient
 
@@ -122,6 +124,19 @@ def _transcript_relpath(cfg: Config, chat: dict[str, Any]) -> str:
     return f"{cfg.webui_sessions_dir}/{date} {slug}.md"
 
 
+def _store(cfg: Config, previous: str | None, relpath: str, content: str) -> None:
+    with vault_lock(cfg.shared_path):
+        if previous and previous != relpath:
+            # The chat was renamed; drop the stale file so the sync pass
+            # removes it from the collection instead of leaving a duplicate.
+            try:
+                os.unlink(os.path.join(cfg.vault_path, previous))
+            except OSError:
+                pass
+
+        vault.write_note(cfg.vault_path, relpath, content)
+
+
 async def export_chats(client: WebUIClient, cfg: Config, state: State) -> int:
     """Write new/changed chats into the vault. Returns the number written."""
     try:
@@ -162,20 +177,16 @@ async def export_chats(client: WebUIClient, cfg: Config, state: State) -> int:
             continue
 
         relpath = _transcript_relpath(cfg, chat)
-        previous = known.get("relpath")
-        if previous and previous != relpath:
-            # The chat was renamed; drop the stale file so the sync pass
-            # removes it from the collection instead of leaving a duplicate.
-            try:
-                os.unlink(os.path.join(cfg.vault_path, previous))
-            except OSError:
-                pass
-
         content = render_transcript(chat, messages)
         if cfg.dry_run:
             LOG.info("[dry-run] would export chat %s -> %s", chat_id, relpath)
         else:
-            vault.write_note(cfg.vault_path, relpath, content)
+            try:
+                # In a thread: it may wait for the shared write lock.
+                await asyncio.to_thread(_store, cfg, known.get("relpath"), relpath, content)
+            except LockUnavailable as exc:
+                LOG.warning("could not export chat %s: %s", chat_id, exc)
+                continue
 
         state.chats[chat_id] = {"updated_at": updated_at, "relpath": relpath}
         written += 1

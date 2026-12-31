@@ -4,8 +4,13 @@ Import-safe: no environment reads or side effects happen at import time.
 All configuration parsing happens inside load_config().
 """
 
+import logging
 import os
 from dataclasses import dataclass, field
+
+from .corrections import Settings, usable_authors
+
+LOG = logging.getLogger("obsidian-bridge.config")
 
 # Vault-relative directories that never reach any collection: Obsidian's own
 # state, deleted notes, unrendered Templater sources, and runbook drafts.
@@ -96,21 +101,29 @@ def _env_allowlist(name: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(defaults + _env_list(name, ())))
 
 
+def _is_placeholder(value: str) -> bool:
+    return "REPLACE_ME" in value.upper()
+
+
 def _env_tokens() -> tuple[tuple[str, str], ...]:
     """Collect (name, value) bearer tokens from the environment.
 
     Empty values are skipped so an unset optional key in a Secret does not
-    become a valid empty token. Values are never logged.
+    become a valid empty token. The same goes for a placeholder
+    (REPLACE_ME...): it is written in a repository, so it must admit nobody.
+    Values are never logged.
     """
     tokens: list[tuple[str, str]] = []
     capture = os.environ.get(CAPTURE_TOKEN_ENV, "").strip()
-    if capture:
+    if capture and not _is_placeholder(capture):
         tokens.append(("capture", capture))
     for key in sorted(os.environ):
         if not key.startswith(TOKEN_ENV_PREFIX) or len(key) == len(TOKEN_ENV_PREFIX):
             continue
         value = os.environ[key].strip()
-        if value:
+        if _is_placeholder(value):
+            LOG.warning("token %s is a placeholder; ignored", key[len(TOKEN_ENV_PREFIX) :].lower())
+        elif value:
             tokens.append((key[len(TOKEN_ENV_PREFIX) :].lower(), value))
     return tuple(tokens)
 
@@ -154,6 +167,19 @@ class Config:
     mcp_allowed_hosts: tuple[str, ...] = DEFAULT_MCP_ALLOWED_HOSTS
     mcp_allowed_origins: tuple[str, ...] = DEFAULT_MCP_ALLOWED_ORIGINS
 
+    # Folder on the vault's volume, outside the vault, with the lock every
+    # writer of the vault takes (locking.py). Empty = no lock, as before 0.3.0.
+    shared_path: str = ""
+    # Touched by obsidian-sync while it is connected and up to date.
+    sync_marker: str = ""
+    # Token names that may correct their own recent captures (corrections.py).
+    # Empty = the feature is off: no ledger, no tools.
+    correction_authors: tuple[str, ...] = ()
+    corrections_max_age: int = 86400
+    corrections_per_note: int = 5
+    corrections_per_day: int = 20
+    vault_filer_parked: bool = False
+
     @property
     def agent_excludes(self) -> tuple[str, ...]:
         """The agent folder plus its former names, for the curated collection."""
@@ -173,6 +199,21 @@ class Config:
     def webui_sessions_dir(self) -> str:
         """Where Open WebUI chat exports land before the sync loop picks them up."""
         return f"{self.agent_dir}/sessions/webui"
+
+
+def correction_settings(cfg: Config) -> Settings:
+    """What corrections.py needs. Its state lies beside the sync state, so in the same backup."""
+    return Settings(
+        vault=cfg.vault_path,
+        state=os.path.join(os.path.dirname(cfg.state_path) or ".", "corrections"),
+        shared=cfg.shared_path,
+        marker=cfg.sync_marker,
+        authors=usable_authors(cfg.tokens, cfg.correction_authors),
+        max_age=cfg.corrections_max_age,
+        per_note=cfg.corrections_per_note,
+        per_day=cfg.corrections_per_day,
+        filer_parked=cfg.vault_filer_parked,
+    )
 
 
 def load_config(*, require_webui: bool = True) -> Config:
@@ -220,4 +261,13 @@ def load_config(*, require_webui: bool = True) -> Config:
         legacy_agent_dirs=_env_list("LEGACY_AGENT_DIRS", DEFAULT_LEGACY_AGENT_DIRS),
         mcp_allowed_hosts=_env_allowlist("MCP_ALLOWED_HOSTS", DEFAULT_MCP_ALLOWED_HOSTS),
         mcp_allowed_origins=_env_allowlist("MCP_ALLOWED_ORIGINS", DEFAULT_MCP_ALLOWED_ORIGINS),
+        shared_path=os.environ.get("SHARED_PATH", "").strip(),
+        sync_marker=os.environ.get("SYNC_MARKER", "").strip(),
+        correction_authors=tuple(n.lower() for n in _env_list("CORRECTIONS_AUTHORS", ())),
+        corrections_max_age=_env_int("CORRECTIONS_MAX_AGE_HOURS", 24) * 3600,
+        corrections_per_note=_env_int("CORRECTIONS_PER_NOTE", 5),
+        corrections_per_day=_env_int("CORRECTIONS_PER_DAY", 20),
+        # Anything but the word "parked" means vault-filer must say what it is
+        # working on.
+        vault_filer_parked=os.environ.get("VAULT_FILER", "").strip().lower() == "parked",
     )

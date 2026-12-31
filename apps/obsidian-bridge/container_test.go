@@ -255,6 +255,33 @@ assert stats.updated == 2 and not stats.failed, stats
 assert removes == [("old-a", "true"), ("old-b", "true")], removes
 assert deletes == ["old-b"], deletes`
 
+// correctionsInTheFinishedImage asserts that the corrections of a client's own captures are off without
+// settings, and that with them the exchange of two files (renameat2, called through libc) works in this image:
+// capture, correct, undo, and a refusal for another client. The full tests run while the image is built.
+const correctionsInTheFinishedImage = `import os, pathlib, tempfile
+os.environ.update(WEBUI_URL="http://x", WEBUI_KEY="k", BRAIN_TOKEN_WEB="w" * 40)
+from bridge.config import load_config
+from bridge.main import start_corrections
+assert start_corrections(load_config()) is None
+d = pathlib.Path(tempfile.mkdtemp())
+(d / "vault").mkdir()
+(d / "connected").touch()
+os.environ.update(VAULT_PATH=str(d / "vault"), STATE_PATH=str(d / "state/state.json"), SHARED_PATH=str(d / "shared"),
+                  SYNC_MARKER=str(d / "connected"), VAULT_FILER="parked", CORRECTIONS_AUTHORS="web")
+c = start_corrections(load_config())
+path = c.create(iter(["a.md"]), b"boils at 90", "web")
+done = c.correct("web", path, c.status("web", path)["sha256"], "90", "100")
+assert (d / "vault" / path).read_bytes() == b"boils at 100"
+from bridge.corrections import Refused
+try:
+    c.undo("other", path, done["sha256"])
+except Refused:
+    pass
+else:
+    raise SystemExit("another client could undo")
+c.undo("web", path, done["sha256"])
+assert (d / "vault" / path).read_bytes() == b"boils at 90"`
+
 func Test(t *testing.T) {
 	image := helpers.GetTestImage("ghcr.io/fastlorenzo/obsidian-bridge:rolling")
 
@@ -272,4 +299,5 @@ func Test(t *testing.T) {
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", rejectedUploadDeleteFailureFailsOneNote)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", removalFailureFailsOneNote)
 	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", updateRetiresWithoutRedundantDelete)
+	helpers.RequireCommandSucceeds(t, image, app, "python", "-c", correctionsInTheFinishedImage)
 }

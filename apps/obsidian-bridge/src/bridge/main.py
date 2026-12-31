@@ -4,13 +4,15 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from .chats import export_chats
-from .config import Config, load_config
+from .config import Config, correction_settings, load_config
+from .corrections import Corrections
 from .state import load_state, save_state
 from .sync import sync_all
 from .webui import WebUIClient
@@ -51,10 +53,38 @@ async def sync_loop(cfg: Config, client: WebUIClient, state: Any) -> None:
         await asyncio.sleep(cfg.sync_interval)
 
 
+def start_corrections(cfg: Config) -> Corrections | None:
+    """The feature with its preconditions, or None. A mistake in its settings must not stop the bridge."""
+    if cfg.shared_path:
+        # vault-filer mounts this folder too. The kubelet would create it as
+        # root, so it has to exist before that pod starts.
+        try:
+            os.makedirs(cfg.shared_path, exist_ok=True)
+        except OSError as exc:
+            LOG.error("shared lock folder: %s", exc.strerror)
+    if not cfg.correction_authors:
+        return None
+    settings = correction_settings(cfg)
+    for name in cfg.correction_authors:
+        if name not in settings.authors:
+            LOG.warning("corrections: %s has no token of its own (missing, shared, double or too short)", name)
+    if not (settings.shared and settings.marker and cfg.tokens):
+        LOG.error("corrections stay off: SHARED_PATH, SYNC_MARKER and bearer tokens are required")
+        return None
+    try:
+        corrections = Corrections(settings)
+    except (OSError, ValueError) as exc:
+        LOG.error("corrections stay off: %s", exc)
+        return None
+    LOG.info("corrections on for: %s", ", ".join(sorted(settings.authors)) or "nobody")
+    return corrections
+
+
 def build_app(cfg: Config) -> Any:
     from .server import RUNTIME, create_app, mcp
 
     RUNTIME.cfg = cfg
+    RUNTIME.corrections = start_corrections(cfg)
 
     @asynccontextmanager
     async def lifespan(_app: Any) -> AsyncIterator[None]:
