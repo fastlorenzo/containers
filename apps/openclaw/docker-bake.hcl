@@ -6,7 +6,7 @@ variable "APP" {
 
 variable "VERSION" {
   // renovate: datasource=docker depName=ghcr.io/openclaw/openclaw
-  default = "2026.12.25"
+  default = "2026.12.26"
 }
 
 variable "SOURCE" {
